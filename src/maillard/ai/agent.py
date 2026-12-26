@@ -285,13 +285,17 @@ class RoastAIAgent:
 
     def note_charge(self, roast_id: str | None) -> None:
         """A new charge may resume auto after a previous drop or emergency stop."""
+        if roast_id is not None and roast_id == self._guard_roast_id:
+            return
+        self._reset_memory()
+        self._guard_roast_id = roast_id
+        self._sync_marked_events()
         self._resume_blocked = False
         self._link_paused = False
         self._link_paused_at = None
-        self._auto_drop_sent = False
-        if roast_id != self._guard_roast_id:
-            self._guard_roast_id = roast_id
-            self._development.reset()
+
+    async def prepare_reconnect(self) -> None:
+        await self._fallback_from_auto("Operator requested a new connection", stop_loop=True)
 
     def block_auto_resume(self) -> None:
         """Drop and emergency stop outrank a pending auto resume."""
@@ -346,6 +350,7 @@ class RoastAIAgent:
 
     def _reset_memory(self) -> None:
         self._marked_events.clear()
+        self._last_suggestion = None
         self._last_ask_text = None
         self._last_ask_time = 0.0
         self._last_phase = None

@@ -390,6 +390,9 @@ def create_router() -> APIRouter:
             return {"status": "error", "error": f"Invalid driver_type: {dtype}"}
 
         try:
+            agent = _get_ai_agent(request)
+            if state.is_roast_active and _ai_is_auto(agent):
+                await agent.prepare_reconnect()
             await state.connect_roaster(
                 driver_type=dtype,  # type: ignore[arg-type]
                 host=body.host,
@@ -852,6 +855,10 @@ def create_router() -> APIRouter:
             charged_at=charge_time,
         )
         state.roast_session = session
+        agent = _get_ai_agent(request)
+        if agent is not None:
+            agent.note_charge(roast_id)
+            agent.set_pending_coffee_id(body.coffee_id)
         state.roast_context.is_active = True
         state.roast_context.charge_time = charge_time.timestamp()
         state.roast_context.coffee_id = body.coffee_id
@@ -876,7 +883,6 @@ def create_router() -> APIRouter:
         # Manual-first: the watchdog only e-stops while the AI is in AUTO
         # control. In manual/suggest the operator is in control, so a quiet
         # AI just produces a warning.
-        agent = _get_ai_agent(request)
         safety_monitor = SafetyMonitor(
             driver=state.driver,
             event_bus=state.event_bus,
@@ -912,11 +918,6 @@ def create_router() -> APIRouter:
             {"control_mode": roast_record.control_mode, "plan_id": roast_record.plan_id}
         )
 
-        # Tell AI agent about the coffee for history lookup
-        if agent and body.coffee_id:
-            agent.set_pending_coffee_id(body.coffee_id)
-        if agent is not None:
-            agent.note_charge(roast_id)
         await _start_suggestion_engine(
             state,
             profile,

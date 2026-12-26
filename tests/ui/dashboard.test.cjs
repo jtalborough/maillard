@@ -95,9 +95,13 @@ test('preheat points rebase to charge and telemetry leaves saved duration frozen
   assert.equal(roast.elapsed, 0);
   assert.deepEqual(Array.from(roast.chartData.labels), [0, 8]);
   const charge = { roast_id: 'roast', charged_at: '2026-01-01T00:00:10Z', elapsed_seconds: 0 };
+  roast._aiTranscript.push({ content: 'previous' });
   roast.syncCharge(charge);
+  assert.equal(roast._aiTranscript.length, 0);
+  roast._aiTranscript.push({ content: 'current' });
   sample('2026-01-01T00:00:12Z');
   roast.syncCharge({ ...charge, elapsed_seconds: 1 });
+  assert.equal(roast._aiTranscript[0].content, 'current');
   assert.equal(nodes['val-time'].textContent, '2');
   assert.deepEqual(Array.from(roast.chartData.labels), [-10, -2, 2]);
   const marks = Object.values(roast.chart.options.plugins.annotation.annotations);

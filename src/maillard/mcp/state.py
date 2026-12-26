@@ -11,6 +11,7 @@ The ApplicationState class provides lifespan management for async resources.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -78,6 +79,7 @@ class ApplicationState:
     _execution_engine: RoastExecutionEngine | None = field(default=None, repr=False)
     _cooling: CoolingFanController | None = field(default=None, repr=False)
     _initialized: bool = field(default=False, repr=False)
+    _connect_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _driver_type: DriverType = field(default="kaleido", repr=False)
 
     def cooling_fan(self) -> CoolingFanController:
@@ -266,40 +268,36 @@ class ApplicationState:
             ConnectionError: If connection fails
             RuntimeError: If already connected
         """
-        if self.driver is not None and self.driver.is_connected:
-            raise RuntimeError("Already connected to roaster")
+        async with self._connect_lock:
+            if self.driver is not None and self.driver.is_connected:
+                raise RuntimeError("Already connected to roaster")
 
-        # Clean up any existing driver (may have a ghost reconnect loop)
-        if self.driver is not None:
-            try:
-                await self.driver.disconnect()
-            except Exception:
-                _logger.debug("Cleanup of old driver during connect", exc_info=True)
-            self.driver = None
-
-        # Create driver
-        dtype = driver_type or self._driver_type
-        self.driver = self.create_driver(dtype)
-        self._driver_type = dtype
-
-        # Determine connection parameters
-        connect_host = host or self.config.kaleido_host
-        connect_port = port or self.config.kaleido_port
-
-        _logger.info("Connecting to roaster at %s:%d", connect_host, connect_port)
-
-        try:
-            await self.driver.connect(connect_host, connect_port)
-            _logger.info("Connected to roaster")
-        except Exception:
-            _logger.exception("Failed to connect to roaster at %s:%d", connect_host, connect_port)
+            session = self.roast_session
+            if self._monitor is not None:
+                await self._monitor.begin_reconnect()
+            await self.halt_heat_sources()
             if self.driver is not None:
+                await self.driver.disconnect()
+                self.driver = None
+
+            dtype = driver_type or self._driver_type
+            driver = self.create_driver(dtype)
+            try:
+                await driver.connect(host or self.config.kaleido_host, port or self.config.kaleido_port)
+                if not driver.is_connected or self.roast_session is not session:
+                    raise ConnectionError("Connection lost or roast changed during connect")
+                if self._monitor is not None:
+                    self._monitor.replace_driver(driver)
+                if self._safety_monitor is not None:
+                    self._safety_monitor.replace_driver(driver)
+                self.driver = driver
+                self._driver_type = dtype
+            except (Exception, asyncio.CancelledError):
                 try:
-                    await self.driver.disconnect()
+                    await driver.disconnect()
                 except Exception:
-                    _logger.debug("Cleanup of failed driver connection", exc_info=True)
-            self.driver = None
-            raise
+                    _logger.warning("Cleanup of failed driver connection", exc_info=True)
+                raise
 
     async def disconnect_roaster(self) -> None:
         """Disconnect from the roaster.
