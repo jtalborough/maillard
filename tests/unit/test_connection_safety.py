@@ -3,7 +3,7 @@
 import asyncio
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -301,3 +301,58 @@ async def test_disconnect_between_hs_and_hp_does_not_apply_old_heat():
     await manager._send_once()
     driver._send_message.assert_awaited_once_with('HS', '1')
     assert manager.get_status()['state'] == 'paused_disconnected'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial,other", [("kaleido", "simulator"), ("simulator", "kaleido")])
+async def test_active_reconnect_pins_target_across_failure(monkeypatch, initial, other):
+    from maillard.mcp.tools.roaster import connect_roaster
+    from maillard.roasting.session import RoastSession
+
+    def driver():
+        return SimpleNamespace(is_connected=True, connect=AsyncMock(), disconnect=AsyncMock())
+
+    original, failed, recovered, idle = (driver() for _ in range(4))
+    failed.connect.side_effect = ConnectionError("offline")
+    factory = Mock(side_effect=[original, failed, recovered, idle])
+    state = ApplicationState()
+    monkeypatch.setattr(state, "create_driver", factory)
+    await state.connect_roaster(initial, "roaster.example", 8080)
+    roast = RoastSession.start(state.event_bus, 180)
+    state.roast_session = roast
+    monitor = state._monitor = RoastMonitor(original, state.event_bus, roast)
+    safety = state._safety_monitor = SafetyMonitor(original, state.event_bus, roast, state.config)
+    original.is_connected = False
+    await monitor.begin_reconnect()
+
+    for expected in (original, None):
+        for override in ({"driver_type": other}, {"host": "other.example"}, {"port": 8081}):
+            calls = factory.call_count
+            with pytest.raises(RuntimeError, match="active roast"):
+                await state.connect_roaster(**override)
+            assert factory.call_count == calls
+            assert state.driver is expected
+            assert state.roast_session is roast and roast.is_active
+            assert state._monitor is monitor and monitor.connection_lost
+            assert state._safety_monitor is safety and safety.watchdog_enforced
+            assert monitor._driver is safety._driver is original
+        if expected is original:
+            original.disconnect.assert_not_awaited()
+            with pytest.raises(ConnectionError, match="offline"):
+                await state.connect_roaster(initial)
+            failed.connect.assert_awaited_once_with("roaster.example", 8080)
+
+    recovered.read_state = AsyncMock(return_value={})
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context={"state": state}))
+    result = await connect_roaster(ctx)
+    assert (result["host"], result["port"]) == ("roaster.example", 8080)
+    factory.assert_called_with(initial)
+    recovered.connect.assert_awaited_once_with("roaster.example", 8080)
+    assert state.driver is monitor._driver is safety._driver is recovered
+    assert monitor.connection_lost
+    state._monitor = state._safety_monitor = None
+    state.clear_roast_context()
+    await state.disconnect_roaster()
+    await state.connect_roaster(other, "other.example", 8081)
+    factory.assert_called_with(other)
+    idle.connect.assert_awaited_once_with("other.example", 8081)

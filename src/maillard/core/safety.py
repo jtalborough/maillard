@@ -215,6 +215,12 @@ class SafetyMonitor:
         """Whether a stale watchdog triggers an emergency stop."""
         return self._watchdog_enforced
 
+    def replace_driver(self, driver: RoasterDriver) -> None:
+        self._driver = driver
+        self._alerted_conditions.difference_update(
+            {"bt_over_limit", "et_over_limit", "duration_exceeded", "watchdog_emergency"}
+        )
+
     def set_watchdog_enforced(self, enforced: bool) -> None:
         """Switch watchdog behavior when the control mode changes mid-roast.
 

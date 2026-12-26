@@ -23,10 +23,10 @@ from maillard.mcp.state import ApplicationState
 async def sim_app(mongo_db):  # noqa: ARG001 - fixture initializes Beanie
     from maillard.web.routes import create_router
 
-    sim = SimulatorDriver()
-    await sim.connect("simulator")
     state = ApplicationState(config=MaillardConfig(poll_interval=0.1))
-    state.driver = sim
+    await state.connect_roaster("simulator")
+    sim = state.driver
+    assert isinstance(sim, SimulatorDriver)
 
     app = FastAPI()
     app.state.maillard = state
@@ -488,3 +488,74 @@ async def test_charge_anchors_live_events_and_saved_duration_after_preheat(sim_a
     assert (await client.get(url)).json() == {
         "status": "completed", "total_time_seconds": saved.total_time_seconds,
     }
+
+
+@pytest.mark.asyncio
+async def test_active_reconnect_preserves_monitoring_and_stays_manual(sim_app, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from maillard.ai.agent import AIMode, RoastAIAgent
+
+    client, state, app, original = sim_app
+    agent = RoastAIAgent(state, MagicMock())
+    app.state.ai_agent = agent
+    charge = (await client.post("/api/charge", json={})).json()
+    session = state.roast_session
+    monitor, safety = state._monitor, state._safety_monitor
+    tasks = monitor._task, monitor._freshness_task, safety._watchdog_task
+    await monitor._poll_once()
+    await asyncio.sleep(0)
+    before = session.sample_count
+    assert before
+    agent._mode = AIMode.AUTO
+    agent._link_paused = True
+    safety.set_watchdog_enforced(True)
+    agent._record_transcript("operator", "action", "current")
+    state._heating_manager = MagicMock(stop=AsyncMock())
+    state._execution_engine = MagicMock(stop=AsyncMock())
+    heater, engine = state._heating_manager, state._execution_engine
+    await original.disconnect()
+    monitor._alarm_clear_seconds = 0.1
+    failed = SimulatorDriver()
+    failed.connect = AsyncMock(side_effect=ConnectionError("offline"))
+    failed.disconnect = AsyncMock()
+    replacements = [SimulatorDriver(), SimulatorDriver()]
+    monkeypatch.setattr(state, "create_driver", MagicMock(side_effect=[failed, *replacements]))
+
+    async def reconnect():
+        return (await client.post("/api/connect", json={"driver_type": "simulator"})).json()
+
+    try:
+        assert (await reconnect())["status"] == "error"
+        failed.disconnect.assert_awaited_once()
+        heater.stop.assert_awaited_once()
+        engine.stop.assert_awaited_once()
+        assert agent.mode == AIMode.OFF
+        assert state.driver is None and monitor.connection_lost
+        assert state.roast_session is session and session.sample_count >= before
+        for driver in replacements:
+            safety._alerted_conditions.add("bt_over_limit")
+            assert (await reconnect())["status"] == "connected"
+            assert "bt_over_limit" not in safety._alerted_conditions
+            assert agent.get_transcript()[0]["content"] == "current"
+            assert state._heating_manager is state._execution_engine is None
+            assert state.driver is monitor._driver is safety._driver is driver
+            assert agent.mode == AIMode.OFF and not safety.watchdog_enforced
+            assert await agent._handle_link() == "blocked"
+            assert state.roast_session is session and session.roast_id == charge["roast_id"]
+            assert monitor.connection_lost
+            assert (await reconnect())["status"] == "already_connected"
+            assert tasks == (monitor._task, monitor._freshness_task, safety._watchdog_task)
+            assert len(driver._connection_listeners) == 1
+            before = session.sample_count
+            async with asyncio.timeout(3):
+                while session.sample_count <= before or monitor.connection_lost:
+                    await asyncio.sleep(0.02)
+            assert monitor.link_state == "ok"
+            await safety._check_bt_limit(safety.limits.max_bt_temp + 1)
+            assert driver.state["FC"] == 100 and driver.state["HP"] == 0
+            await driver.disconnect()
+        assert not original._connection_listeners and not replacements[0]._connection_listeners
+    finally:
+        for driver in replacements:
+            await driver.disconnect()

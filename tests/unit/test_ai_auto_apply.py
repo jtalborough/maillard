@@ -273,3 +273,31 @@ def test_stale_fc_denial_is_dropped_from_the_prompt():
     assert "Use drop target 201C." in text
     assert "no FC yet" not in text
     assert "color is even" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_fc,limit", [(None, 60), (420, 30)])
+async def test_new_charge_scopes_events_transcript_and_link_timeout(current_fc, limit):
+    from maillard.roasting.session import RoastSession
+
+    agent = _agent()
+    agent.note_charge("previous")
+    agent._marked_events.add("fc_start")
+    agent._record_transcript("operator", "action", "previous")
+    session = RoastSession.start(agent._state.event_bus, 180, roast_id="current")
+    agent._state.roast_session = session
+    if current_fc is not None:
+        session.machine.mark_first_crack(180, current_fc)
+    agent.note_charge("current")
+    assert agent.get_transcript() == []
+    assert ("fc_start" in agent._marked_events) == (current_fc is not None)
+    agent._record_transcript("operator", "action", "current")
+    agent.note_charge("current")
+    assert [entry["content"] for entry in agent.get_transcript()] == ["current"]
+    agent._mode = AIMode.AUTO
+    agent._state.driver.is_connected = False
+    agent._link_paused = True
+    agent._link_paused_at = time.monotonic() - limit + 1
+    assert await agent._handle_link() == "paused"
+    agent._link_paused_at -= 2
+    assert await agent._handle_link() == "fallback"

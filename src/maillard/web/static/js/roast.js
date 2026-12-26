@@ -237,6 +237,9 @@ const Roast = {
         this.chartData.labels.forEach((time, index, labels) => { labels[index] = time + offset; });
       }
       this.chartRoastId = roast.roast_id;
+      this._aiTranscript = [];
+      this.renderAITranscript();
+      this.loadAITranscript();
       this.chargeTimestamp = chargedAt;
       if (this.chart) this.chart.options.scales.x.title.text = 'Time from charge';
       this._addAnnotation(0, 'CHARGE', '#22c55e');
@@ -911,8 +914,9 @@ const Roast = {
 
   async loadAITranscript() {
     if (!App.aiAvailable) return;
+    const roastId = this.chartRoastId;
     const data = await apiGet('/api/ai/transcript');
-    if (!data || !data.available) return;
+    if (this.chartRoastId !== roastId || !data || !data.available) return;
     this._aiTranscript = data.entries || [];
     this.renderAITranscript();
   },

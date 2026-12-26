@@ -250,8 +250,7 @@ async def connect_roaster(
         dtype = driver_type  # type: ignore[assignment]
 
     # Connect
-    connect_host = host or state.config.kaleido_host
-    connect_port = port or state.config.kaleido_port
+    connect_host, connect_port = state.resolve_endpoint(host, port)
 
     try:
         await state.connect_roaster(driver_type=dtype, host=connect_host, port=connect_port)

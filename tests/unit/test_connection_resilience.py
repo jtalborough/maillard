@@ -297,3 +297,30 @@ async def test_short_stall_keeps_socket_open():
     await driver.read_state()
     driver._websocket.close.assert_awaited_once()
     assert driver._forced_close
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
+async def test_replaced_driver_cannot_publish_late_read(failed):
+    bus = EventBus()
+    events = []
+    bus.on(StateChangeEvent, events.append)
+    pending = asyncio.get_running_loop().create_future()
+
+    async def read():
+        return await pending
+
+    old = SimpleNamespace(is_connected=False, read_state=read)
+    new = SimpleNamespace(is_connected=True, read_state=AsyncMock(return_value={"BT": 175}))
+    monitor = RoastMonitor(old, bus, RoastSession.start(bus, 180))
+    poll = asyncio.create_task(monitor._poll_once())
+    await asyncio.sleep(0)
+    monitor.replace_driver(new)
+    if failed:
+        pending.set_exception(ConnectionError("closed"))
+    else:
+        pending.set_result({"BT": 160})
+    await poll
+    await monitor._poll_once()
+    await asyncio.sleep(0)
+    assert [event.state["BT"] for event in events] == [175]

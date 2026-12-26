@@ -73,6 +73,20 @@ class RoastMonitor:
         self._task = asyncio.create_task(self._loop(), name="roast-monitor")
         _logger.info("Roast monitor started (interval=%.1fs)", self._poll_interval)
 
+    async def begin_reconnect(self) -> None:
+        self._fresh_since = None
+        await self._set_connection_alarm(True)
+
+    def replace_driver(self, driver: RoasterDriver) -> None:
+        if hasattr(self._driver, "remove_connection_listener"):
+            self._driver.remove_connection_listener(self._on_connection_event)
+        if hasattr(driver, "add_connection_listener"):
+            driver.add_connection_listener(self._on_connection_event)
+        self._driver = driver
+        self._previous_sample_time = getattr(driver, "last_bt_sample_time", None)
+        self._fresh_since = None
+        self._consecutive_errors = 0
+
     async def stop(self) -> None:
         """Cancel task, await completion. Idempotent."""
         if hasattr(self._driver, "remove_connection_listener"):
@@ -177,9 +191,12 @@ class RoastMonitor:
 
     async def _poll_once(self) -> None:
         """Execute a single poll cycle."""
+        driver = self._driver
         try:
-            state = await self._driver.read_state()
+            state = await driver.read_state()
         except Exception:
+            if driver is not self._driver:
+                return
             self._consecutive_errors += 1
             _logger.warning(
                 "Monitor poll error (%d/%d consecutive)",
@@ -197,6 +214,8 @@ class RoastMonitor:
             ))
             return
 
+        if driver is not self._driver:
+            return
         # Reset error counter on success
         self._consecutive_errors = 0
 
