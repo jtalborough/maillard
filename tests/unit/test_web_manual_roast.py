@@ -23,10 +23,10 @@ from maillard.mcp.state import ApplicationState
 async def sim_app(mongo_db):  # noqa: ARG001 - fixture initializes Beanie
     from maillard.web.routes import create_router
 
-    sim = SimulatorDriver()
-    await sim.connect("simulator")
     state = ApplicationState(config=MaillardConfig(poll_interval=0.1))
-    state.driver = sim
+    await state.connect_roaster("simulator")
+    sim = state.driver
+    assert isinstance(sim, SimulatorDriver)
 
     app = FastAPI()
     app.state.maillard = state
