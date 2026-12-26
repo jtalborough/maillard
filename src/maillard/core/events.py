@@ -253,7 +253,7 @@ class DropSuggested(BaseEvent):
 class AISuggestionEvent(BaseEvent):
     """Event emitted when the AI agent produces a suggestion.
 
-    Published by the RoastAIAgent after each Haiku analysis cycle.
+    Published by the RoastAIAgent after each live analysis cycle.
     The dashboard displays reasoning and action buttons.
 
     Attributes:

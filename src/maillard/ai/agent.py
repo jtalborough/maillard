@@ -28,6 +28,7 @@ import anthropic
 
 from maillard.ai.calibration import format_calibration, get_calibration, load_calibration
 from maillard.ai.history import format_history_for_prompt, load_roast_history
+from maillard.ai.utils import response_text
 from maillard.core.config import get_config
 from maillard.core.events import (
     AISuggestionEvent,
@@ -663,7 +664,7 @@ class RoastAIAgent:
                 system="You are an expert coffee roastmaster. Give a concise pre-roast plan based on the data provided. Do NOT ask for additional information — use what is given.",
                 messages=[{"role": "user", "content": prompt_text}],
             )
-            plan_text = response.content[0].text if response.content else ""
+            plan_text = response_text(response)
             if plan_text:
                 entry = self._record_transcript("ai", "plan", f"Pre-roast plan:\n{plan_text}")
                 event = AISuggestionEvent(reasoning=f"Pre-roast plan:\n{plan_text}")
@@ -692,7 +693,7 @@ class RoastAIAgent:
                 system="You are an expert coffee roastmaster. Analyze this roast vs past roasts.",
                 messages=[{"role": "user", "content": comparison_text}],
             )
-            analysis = response.content[0].text if response.content else ""
+            analysis = response_text(response)
             if analysis:
                 entry = self._record_transcript(
                     "ai", "analysis", f"Post-roast analysis:\n{analysis}"
@@ -1438,7 +1439,7 @@ class RoastAIAgent:
             _logger.warning("AI API call failed (model=%s)", self._model, exc_info=True)
             return None
 
-        text = response.content[0].text if response.content else ""
+        text = response_text(response)
         return self._parse_json(text)
 
     @staticmethod
