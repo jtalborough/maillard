@@ -5,9 +5,16 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from anthropic.types import Message
 
 _logger = logging.getLogger(__name__)
+
+
+def response_text(response: Message) -> str:
+    return "".join(block.text for block in response.content if block.type == "text")
 
 
 def parse_llm_json(text: str) -> dict[str, Any] | None:

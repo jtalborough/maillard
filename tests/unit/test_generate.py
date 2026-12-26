@@ -368,7 +368,7 @@ async def _generate_payload(payload):
     from maillard.ai.generate import generate_ai_profile
 
     client = SimpleNamespace(messages=SimpleNamespace(create=AsyncMock(
-        return_value=SimpleNamespace(content=[SimpleNamespace(text=json.dumps(payload))])
+        return_value=SimpleNamespace(content=[SimpleNamespace(type="text", text=json.dumps(payload))])
     )))
     baseline = compute_heuristic_profile(None, batch_size_grams=450)
     return await generate_ai_profile(baseline, None, client, "test-model")

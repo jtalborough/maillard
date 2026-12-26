@@ -19,8 +19,8 @@ def test_model_defaults(monkeypatch):
     monkeypatch.delenv("MAILLARD_AI_LIVE_MODEL", raising=False)
     monkeypatch.delenv("MAILLARD_AI_PLAN_MODEL", raising=False)
     config = MaillardConfig(_env_file=None)
-    assert config.ai_live_model == "claude-haiku-4-5-20251001"
-    assert config.ai_plan_model == "claude-sonnet-4-5-20250929"
+    assert config.ai_live_model == "claude-opus-5-6"
+    assert config.ai_plan_model == "claude-opus-5-6"
     assert config.ai_auto_control_enabled is False
 
 
@@ -59,23 +59,50 @@ def _request(app):
     return Request({"type": "http", "app": app})
 
 
-@pytest.mark.asyncio
-async def test_live_agent_uses_configured_model():
-    client = SimpleNamespace(messages=SimpleNamespace(create=AsyncMock(
-        return_value=SimpleNamespace(content=[SimpleNamespace(text='{"reasoning": "observe"}')]),
-    )))
-    agent = RoastAIAgent(_state(), client)
-    await agent._call_llm([{"role": "user", "content": "test"}])
-    assert client.messages.create.call_args.kwargs["model"] == "custom-live"
-    assert agent.get_status()["plan_model"] == "custom-plan"
+def _response(text):
+    content = [SimpleNamespace(type="thinking", thinking="internal")]
+    if text is not None:
+        content.append(SimpleNamespace(type="text", text=text))
+    return SimpleNamespace(content=content)
+
+
+def _check_request(create, model):
+    create.assert_awaited_once()
+    kwargs = create.await_args.kwargs
+    assert kwargs["model"] == model
+    assert set(kwargs) == {"model", "max_tokens", "system", "messages"}
+    assert kwargs["messages"][-1]["role"] == "user"
+
+
+@pytest.fixture(params=[False, True])
+def model_config(monkeypatch, request):
+    if request.param:
+        config = _state().config
+    else:
+        monkeypatch.delenv("MAILLARD_AI_LIVE_MODEL", raising=False)
+        monkeypatch.delenv("MAILLARD_AI_PLAN_MODEL", raising=False)
+        config = MaillardConfig(_env_file=None)
+    monkeypatch.setattr("maillard.ai.generate.get_config", lambda: config)
+    return config
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [None, "exception", "invalid_json", "invalid_phases"])
-async def test_planner_model_and_fallback(monkeypatch, caplog, failure):
+@pytest.mark.parametrize("text", ['{"reasoning": "observe"}', None])
+async def test_live_agent_uses_configured_model(model_config, text):
+    create = AsyncMock(return_value=_response(text))
+    client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    agent = RoastAIAgent(SimpleNamespace(config=model_config), client)
+    result = await agent._call_llm([{"role": "user", "content": "test"}])
+    _check_request(create, model_config.ai_live_model)
+    assert result == ({"reasoning": "observe"} if text else None)
+    assert agent.get_status()["plan_model"] == model_config.ai_plan_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "exception", "invalid_json", "invalid_phases", "no_text"])
+async def test_planner_model_and_fallback(monkeypatch, caplog, model_config, failure):
     import json
 
-    monkeypatch.setenv("MAILLARD_AI_PLAN_MODEL", "custom-plan")
     monkeypatch.setattr("maillard.ai.generate.load_roast_history", AsyncMock(return_value=None))
     heuristic = compute_heuristic_profile(None)
     text = json.dumps({"phases": heuristic.phases, "charge_temp": heuristic.charge_temp,
@@ -84,13 +111,15 @@ async def test_planner_model_and_fallback(monkeypatch, caplog, failure):
         text = "not JSON"
     elif failure == "invalid_phases":
         text = '{"phases": []}'
-    create = AsyncMock(return_value=SimpleNamespace(content=[SimpleNamespace(text=text)]))
+    elif failure == "no_text":
+        text = None
+    create = AsyncMock(return_value=_response(text))
     if failure == "exception":
         create.side_effect = RuntimeError("mock model unavailable")
     client = SimpleNamespace(messages=SimpleNamespace(create=create))
     with caplog.at_level(logging.WARNING):
         result = await generate_profile("test-coffee", client=client)
-    assert create.call_args.kwargs["model"] == "custom-plan"
+    _check_request(create, model_config.ai_plan_model)
     if failure:
         assert result.source == "heuristic"
         assert result.ai_model is None
@@ -98,7 +127,7 @@ async def test_planner_model_and_fallback(monkeypatch, caplog, failure):
                    for record in caplog.records)
     else:
         assert result.source == "ai"
-        assert result.ai_model == "custom-plan"
+        assert result.ai_model == model_config.ai_plan_model
 
 
 @pytest.mark.asyncio
@@ -153,11 +182,12 @@ async def test_pre_roast_plan_uses_plan_model():
 
     state = _state()
     state.event_bus = EventBus()
-    create = AsyncMock(return_value=SimpleNamespace(content=[SimpleNamespace(text="Observe roast")]))
+    create = AsyncMock(return_value=_response("Observe roast"))
     agent = RoastAIAgent(state, SimpleNamespace(messages=SimpleNamespace(create=create)))
     agent._roast_history = RoastHistory(
         coffee_name="Test", coffee_origin="Ethiopia", coffee_processing=None,
         coffee_altitude=None, coffee_density=None, past_roasts=[], best_roast=None,
     )
     await agent._generate_pre_roast_plan()
-    assert create.call_args.kwargs["model"] == "custom-plan"
+    _check_request(create, "custom-plan")
+    assert "Observe roast" in agent._transcript[-1]["content"]

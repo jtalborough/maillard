@@ -44,10 +44,10 @@ You: "I have an Ethiopian Yirgacheffe, washed process. Let's do a light roast fo
 Claude: [Connects to roaster, generates profile, guides you through the roast]
 ```
 
-Configure AI models independently in `.env` (restart Maillard after changes):
+Configure AI models independently in `.env` (apply changes only when no roast is active):
 
-- `MAILLARD_AI_LIVE_MODEL=claude-haiku-4-5-20251001`: fast live roast advice (default).
-- `MAILLARD_AI_PLAN_MODEL=claude-sonnet-4-5-20250929`: one-off profile and pre-roast planning (default).
+- `MAILLARD_AI_LIVE_MODEL=claude-opus-5-6`: live roast advice (default).
+- `MAILLARD_AI_PLAN_MODEL=claude-opus-5-6`: one-off profile and pre-roast planning (default).
 
 `/api/ai/status` exposes both model names, including when AI is unavailable.
 OAuth setup tokens (`sk-ant-oat01-`) supplied through `ANTHROPIC_API_KEY` use

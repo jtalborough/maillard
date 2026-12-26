@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from maillard.ai.history import RoastHistory, load_roast_history
-from maillard.ai.utils import parse_llm_json
+from maillard.ai.utils import parse_llm_json, response_text
 
 if TYPE_CHECKING:
     import anthropic
@@ -241,7 +241,7 @@ async def generate_ai_recommendation(
             ),
             messages=[{"role": "user", "content": prompt_text}],
         )
-        text = response.content[0].text if response.content else ""
+        text = response_text(response)
         parsed = parse_llm_json(text)
         if parsed:
             return PreRoastRecommendation(
