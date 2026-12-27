@@ -46,10 +46,15 @@ Claude: [Connects to roaster, generates profile, guides you through the roast]
 
 Configure AI models independently in `.env` (apply changes only when no roast is active):
 
-- `MAILLARD_AI_LIVE_MODEL=claude-opus-5-6`: live roast advice (default).
+- `MAILLARD_AI_LIVE_MODEL=claude-haiku-4-5-20251001`: live roast advice (default).
 - `MAILLARD_AI_PLAN_MODEL=claude-opus-5-6`: one-off profile and pre-roast planning (default).
 
 `/api/ai/status` exposes both model names, including when AI is unavailable.
+Existing model settings override these defaults. Each live request has an eight-second
+deadline, a 512-token limit and no retries. The roast transcript and `/api/ai/status`
+show sanitized failure reasons. After three consecutive AUTO failures, control returns
+to manual and the operator must explicitly enable AUTO again.
+
 OAuth setup tokens (`sk-ant-oat01-`) supplied through `ANTHROPIC_API_KEY` use
 Bearer authentication and the OAuth beta header. Credentials do not select models.
 If AI profile generation fails, a warning is logged and the response reports `source="heuristic"`.

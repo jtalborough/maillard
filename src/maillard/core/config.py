@@ -101,7 +101,7 @@ class MaillardConfig(BaseSettings):
     # AI control. Manual is the default; AI auto control (AI writes heat/fan)
     # must be explicitly enabled with MAILLARD_AI_AUTO_CONTROL_ENABLED=true.
     ai_auto_control_enabled: bool = False
-    ai_live_model: str = "claude-opus-5-6"
+    ai_live_model: str = "claude-haiku-4-5-20251001"
     ai_plan_model: str = "claude-opus-5-6"
     auto_drop: bool = False
     development_heat_floor: int = Field(default=35, ge=0, le=100)

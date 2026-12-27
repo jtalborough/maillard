@@ -1,5 +1,6 @@
 """Model routing and authentication tests; all model requests are mocked."""
 
+import json
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -8,7 +9,7 @@ import anthropic
 import pytest
 from fastapi import FastAPI, Request
 
-from maillard.ai.agent import RoastAIAgent
+from maillard.ai.agent import LIVE_TIMEOUT, LiveFailure, RoastAIAgent
 from maillard.ai.generate import compute_heuristic_profile, generate_profile
 from maillard.core.config import MaillardConfig
 from maillard.web.app import _create_ai_client, create_app
@@ -19,7 +20,7 @@ def test_model_defaults(monkeypatch):
     monkeypatch.delenv("MAILLARD_AI_LIVE_MODEL", raising=False)
     monkeypatch.delenv("MAILLARD_AI_PLAN_MODEL", raising=False)
     config = MaillardConfig(_env_file=None)
-    assert config.ai_live_model == "claude-opus-5-6"
+    assert config.ai_live_model == "claude-haiku-4-5-20251001"
     assert config.ai_plan_model == "claude-opus-5-6"
     assert config.ai_auto_control_enabled is False
 
@@ -63,7 +64,7 @@ def _response(text):
     content = [SimpleNamespace(type="thinking", thinking="internal")]
     if text is not None:
         content.append(SimpleNamespace(type="text", text=text))
-    return SimpleNamespace(content=content)
+    return SimpleNamespace(content=content, stop_reason="end_turn")
 
 
 def _check_request(create, model):
@@ -87,22 +88,24 @@ def model_config(monkeypatch, request):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text", ['{"reasoning": "observe"}', None])
-async def test_live_agent_uses_configured_model(model_config, text):
-    create = AsyncMock(return_value=_response(text))
-    client = SimpleNamespace(messages=SimpleNamespace(create=create))
+@pytest.mark.parametrize("has_text", [True, False])
+async def test_live_agent_uses_configured_model(model_config, has_text):
+    decision = {"reasoning": "Hold.", "heat": 45, "fan": 50, "drum": 60, "event": None, "ask": None, "drop": False}
+    create = AsyncMock(return_value=_response(json.dumps(decision) if has_text else None))
+    client = MagicMock()
+    client.with_options.return_value.messages.create = create
     agent = RoastAIAgent(SimpleNamespace(config=model_config), client)
     result = await agent._call_llm([{"role": "user", "content": "test"}])
     _check_request(create, model_config.ai_live_model)
-    assert result == ({"reasoning": "observe"} if text else None)
+    client.with_options.assert_called_once_with(max_retries=0, timeout=LIVE_TIMEOUT)
+    assert create.await_args.kwargs["max_tokens"] == 512
+    assert result == (decision if has_text else LiveFailure.PARSE)
     assert agent.get_status()["plan_model"] == model_config.ai_plan_model
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [None, "exception", "invalid_json", "invalid_phases", "no_text"])
 async def test_planner_model_and_fallback(monkeypatch, caplog, model_config, failure):
-    import json
-
     monkeypatch.setattr("maillard.ai.generate.load_roast_history", AsyncMock(return_value=None))
     heuristic = compute_heuristic_profile(None)
     text = json.dumps({"phases": heuristic.phases, "charge_temp": heuristic.charge_temp,
@@ -182,8 +185,12 @@ async def test_pre_roast_plan_uses_plan_model():
 
     state = _state()
     state.event_bus = EventBus()
+    state.roast_session = state.driver = None
+    state.is_roast_active = True
     create = AsyncMock(return_value=_response("Observe roast"))
-    agent = RoastAIAgent(state, SimpleNamespace(messages=SimpleNamespace(create=create)))
+    client = MagicMock()
+    client.with_options.return_value.messages.create = create
+    agent = RoastAIAgent(state, client)
     agent._roast_history = RoastHistory(
         coffee_name="Test", coffee_origin="Ethiopia", coffee_processing=None,
         coffee_altitude=None, coffee_density=None, past_roasts=[], best_roast=None,

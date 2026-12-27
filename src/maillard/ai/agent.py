@@ -21,10 +21,11 @@ import re
 import time
 from datetime import UTC, datetime
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import uuid4
 
 import anthropic
+from pydantic import BaseModel, ConfigDict, Field
 
 from maillard.ai.calibration import format_calibration, get_calibration, load_calibration
 from maillard.ai.history import format_history_for_prompt, load_roast_history
@@ -54,6 +55,8 @@ from maillard.roasting.development import (
 from maillard.roasting.state import RoastPhase
 
 if TYPE_CHECKING:
+    from anthropic.types import MessageParam
+
     from maillard.ai.history import RoastHistory
     from maillard.mcp.state import ApplicationState
 
@@ -61,6 +64,8 @@ _logger = logging.getLogger(__name__)
 
 ANALYSIS_INTERVAL = 8.0  # seconds between analysis calls
 MAX_CURVE_POINTS = 40  # data points in context
+LIVE_TIMEOUT = 8.0
+LIVE_MAX_TOKENS = 512
 AUTO_FAIL_FALLBACK = 3
 LINK_BLIP_MANUAL_S = 60.0
 LINK_BLIP_AFTER_FC_S = 30.0
@@ -89,6 +94,37 @@ class AIMode(Enum):
     OFF = auto()
     SUGGEST = auto()
     AUTO = auto()
+
+
+class LiveFailure(Enum):
+    API = "API error"
+    TIMEOUT = "request timeout"
+    PARSE = "response parsing or validation failed"
+    LIMIT = "response token limit reached"
+    INTERNAL = "internal error"
+    STALE = "stale response discarded"
+
+
+Percent = Annotated[int, Field(ge=0, le=100)]
+
+
+class LiveDecision(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+
+    reasoning: str = Field(min_length=1, max_length=240)
+    heat: Percent
+    fan: Percent
+    drum: Percent
+    event: Literal["dry_end"] | None
+    ask: Annotated[str, Field(min_length=1, max_length=120)] | None
+    drop: bool
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
 
 
 def _fmt_time(seconds: float | None) -> str:
@@ -144,14 +180,14 @@ Reference specific metrics (DTR, drop temp, phase times) in your reasoning.
 - ONLY ask about first crack (once, when conditions met) or drop confirmation.
 
 ## Response Format
-Respond with ONLY valid JSON, no markdown fences:
+Return exactly one compact JSON object with all seven fields, no markdown or extra text.
 {
-  "reasoning": "1-2 sentence analysis of current state and what you're adjusting",
+  "reasoning": "One short sentence explaining the adjustment, at most 240 characters",
   "heat": <int 0-100>,
   "fan": <int 0-100>,
   "drum": <int 0-100>,
   "event": <"dry_end" or null>,
-  "ask": <question for operator or null>,
+  "ask": <short question up to 120 characters or null>,
   "drop": <true to suggest ending roast, or false>
 }
 
@@ -193,6 +229,8 @@ class RoastAIAgent:
         self._operator_messages: list[dict[str, Any]] = []
         self._last_prompt_snapshot: dict[str, Any] | None = None
         self._auto_fail_count = 0
+        self._revision = 0
+        self._last_failure: str | None = None
         self._fallback_reason: str | None = None
         self._link_paused = False
         self._link_paused_at: float | None = None
@@ -243,10 +281,12 @@ class RoastAIAgent:
             raise PermissionError(
                 "AI auto control is disabled (set MAILLARD_AI_AUTO_CONTROL_ENABLED=true)"
             )
+        self._revision += 1
         old = self._mode
         self._mode = mode
         if mode == AIMode.AUTO:
             self._auto_fail_count = 0
+            self._last_failure = None
             self._fallback_reason = None
             self._resume_blocked = False
             await self._clear_fallback_alert()
@@ -263,6 +303,7 @@ class RoastAIAgent:
         fan: int | None = None,
         drum: int | None = None,
     ) -> bool:
+        self._revision += 1
         if self._mode != AIMode.AUTO and not self._link_paused:
             return False
         if heat is not None:
@@ -300,6 +341,7 @@ class RoastAIAgent:
 
     def block_auto_resume(self) -> None:
         """Drop and emergency stop outrank a pending auto resume."""
+        self._revision += 1
         self._resume_blocked = True
         self._link_paused = False
         self._link_paused_at = None
@@ -350,6 +392,9 @@ class RoastAIAgent:
         return bool(session is not None and getattr(session, "is_active", False))
 
     def _reset_memory(self) -> None:
+        self._revision += 1
+        self._last_failure = None
+        self._auto_fail_count = 0
         self._marked_events.clear()
         self._last_suggestion = None
         self._last_ask_text = None
@@ -380,6 +425,7 @@ class RoastAIAgent:
 
     async def stop(self) -> None:
         """Cancel background task."""
+        self._revision += 1
         self._resume_blocked = True
         self._link_paused = False
         self._link_paused_at = None
@@ -663,12 +709,16 @@ class RoastAIAgent:
         prompt_text = "\n".join(sections)
 
         try:
-            response = await self._client.messages.create(
-                model=self._plan_model,
-                max_tokens=512,
-                system="You are an expert coffee roastmaster. Give a concise pre-roast plan based on the data provided. Do NOT ask for additional information — use what is given.",
-                messages=[{"role": "user", "content": prompt_text}],
-            )
+            context = self._control_context()
+            async with asyncio.timeout(LIVE_TIMEOUT):
+                response = await self._client.with_options(max_retries=0).messages.create(
+                    model=self._plan_model,
+                    max_tokens=512,
+                    system="You are an expert coffee roastmaster. Give a concise pre-roast plan based on the data provided. Do NOT ask for additional information — use what is given.",
+                    messages=[{"role": "user", "content": prompt_text}],
+                )
+            if context != self._control_context() or response.stop_reason != "end_turn":
+                return
             plan_text = response_text(response)
             if plan_text:
                 entry = self._record_transcript("ai", "plan", f"Pre-roast plan:\n{plan_text}")
@@ -677,7 +727,7 @@ class RoastAIAgent:
                 await self._publish_transcript_entry(entry)
                 _logger.info("Published pre-roast plan")
         except Exception:
-            _logger.warning("Failed to generate pre-roast plan", exc_info=True)
+            _logger.warning("Failed to generate pre-roast plan")
 
     async def generate_post_roast_comparison(self, metrics: dict[str, Any]) -> None:
         """One-shot: generate post-roast comparison after drop.
@@ -857,6 +907,21 @@ class RoastAIAgent:
             except Exception:
                 _logger.debug("Failed to auto-mark turning point", exc_info=True)
 
+    def _control_context(self) -> tuple[Any, ...]:
+        session = self._state.roast_session
+        driver = self._state.driver
+        return (
+            self._revision,
+            self._mode,
+            self._resume_blocked,
+            self._state.is_roast_active,
+            id(session),
+            getattr(session, "roast_id", None),
+            len(getattr(session, "connection_events", ())),
+            id(driver),
+            getattr(driver, "connection_generation", None),
+        )
+
     async def _loop(self) -> None:
         """Main loop: build context, call the live model, publish event."""
         while True:
@@ -873,27 +938,33 @@ class RoastAIAgent:
                         continue
 
                 self._auto_detect_turning_point()
+                context = self._control_context()
                 await self._resolve_roast_level()
                 await self._resolve_roast_history()
+                if context != self._control_context() or self._link_is_down():
+                    await asyncio.sleep(1.0)
+                    continue
 
+                self._sync_marked_events()
                 messages = self._build_messages()
                 if messages is None:
                     await asyncio.sleep(ANALYSIS_INTERVAL)
                     continue
 
-                decision = await self._call_llm(messages)
-                failed = decision is None
-                if decision is None:
-                    decision = {
-                        "reasoning": "",
-                        "heat": None,
-                        "fan": None,
-                        "drum": None,
-                        "event": None,
-                        "ask": None,
-                        "drop": False,
-                    }
-
+                marked = self._marked_events.copy()
+                result = await self._call_llm(messages)
+                if self._link_is_down():
+                    if self._mode == AIMode.AUTO:
+                        await self._handle_link()
+                    await asyncio.sleep(1.0)
+                    continue
+                self._sync_marked_events()
+                if context != self._control_context():
+                    await asyncio.sleep(ANALYSIS_INTERVAL)
+                    continue
+                if marked != self._marked_events:
+                    result = LiveFailure.STALE
+                decision = {} if isinstance(result, LiveFailure) else result
                 cmd = self._constrain_decision(decision)
                 auto_applied = False
                 if (
@@ -901,37 +972,27 @@ class RoastAIAgent:
                     and self.auto_control_enabled
                     and not self._resume_blocked
                     and not self._link_is_down()
-                    and (not failed or cmd.constrained or cmd.zero_heat)
+                    and (isinstance(result, dict) or cmd.constrained or cmd.zero_heat)
                 ):
                     auto_applied = await self._auto_apply(decision)
-                elif cmd.zero_heat and self._mode != AIMode.OFF and not self._resume_blocked:
+                elif cmd.zero_heat and self.mode != AIMode.OFF and not self._resume_blocked:
                     await self._auto_apply({"heat": 0})
                 await self._publish_guard(cmd)
 
-                if failed:
-                    if self._mode == AIMode.AUTO:
-                        self._auto_fail_count += 1
-                        if self._auto_fail_count >= AUTO_FAIL_FALLBACK:
-                            await self._fallback_from_auto(
-                                f"AI loop failed {self._auto_fail_count} times"
-                            )
+                if isinstance(result, LiveFailure):
+                    await self._record_failure(result)
                     await asyncio.sleep(ANALYSIS_INTERVAL)
                     continue
 
-                self._auto_fail_count = 0
+                if context != self._control_context() or self._link_is_down():
+                    await asyncio.sleep(ANALYSIS_INTERVAL)
+                    continue
 
                 evt = decision.get("event")
-                if evt in ("turning_point", "fc_start"):
-                    decision["event"] = None
                 if evt and evt in self._marked_events:
                     decision["event"] = None
 
                 self._dedup_ask(decision)
-
-                if self._state._safety_monitor:
-                    self._state._safety_monitor.reset_watchdog()
-
-                self._last_suggestion = decision
 
                 heat = _clamp_control(decision.get("heat"))
                 fan = _clamp_control(decision.get("fan"))
@@ -969,19 +1030,35 @@ class RoastAIAgent:
                 )
                 await self._publish_transcript_entry(entry)
 
+                if context == self._control_context() and not self._link_is_down():
+                    if self._state._safety_monitor:
+                        self._state._safety_monitor.reset_watchdog()
+                    self._last_suggestion = decision
+                    self._auto_fail_count = 0
+                    self._last_failure = None
+
             except asyncio.CancelledError:
                 raise
             except Exception:
-                _logger.warning("AI agent cycle failed", exc_info=True)
-                if self._mode == AIMode.AUTO:
-                    self._auto_fail_count += 1
-                    if self._auto_fail_count >= AUTO_FAIL_FALLBACK:
-                        with contextlib.suppress(Exception):
-                            await self._fallback_from_auto(
-                                f"AI loop failed {self._auto_fail_count} times"
-                            )
+                await self._record_failure(LiveFailure.INTERNAL)
 
             await asyncio.sleep(ANALYSIS_INTERVAL)
+
+    async def _record_failure(self, failure: LiveFailure) -> None:
+        self._last_failure = failure.value
+        self._last_suggestion = None
+        message = f"Live AI failed: {failure.value}"
+        _logger.warning("%s", message)
+        if self._mode == AIMode.AUTO:
+            self._auto_fail_count += 1
+            if self._auto_fail_count >= AUTO_FAIL_FALLBACK:
+                await self._fallback_from_auto(
+                    f"AI loop failed {self._auto_fail_count} times. Last reason: {failure.value}"
+                )
+                return
+        entry = self._record_transcript("system", "error", message)
+        with contextlib.suppress(Exception):
+            await self._publish_transcript_entry(entry)
 
     def _link_is_down(self) -> bool:
         driver = self._state.driver
@@ -1182,6 +1259,11 @@ class RoastAIAgent:
         if driver is None or not driver.is_connected:
             return False
 
+        context = self._control_context()
+
+        def interrupted() -> bool:
+            return context != self._control_context() or self._link_is_down()
+
         heat = _clamp_control(decision.get("heat"))
         if heat is not None:
             if heat > 0:
@@ -1192,19 +1274,27 @@ class RoastAIAgent:
                 if state._heating_manager is not None:
                     await state._heating_manager.stop()
                     state._heating_manager = None
+            if interrupted():
+                return False
             await driver.set_heat(heat)
             applied = True
 
         fan = _clamp_control(decision.get("fan"))
         if fan is not None:
+            if interrupted():
+                return False
             await driver.set_fan(fan)
             applied = True
 
         drum = _clamp_control(decision.get("drum"))
         if drum is not None:
+            if interrupted():
+                return False
             await driver.set_drum(drum)
             applied = True
 
+        if interrupted():
+            return False
         if applied:
             if heat is not None:
                 self._last_controls["heat"] = heat
@@ -1214,7 +1304,7 @@ class RoastAIAgent:
                 self._last_controls["drum"] = drum
         return applied
 
-    def _build_messages(self) -> list[dict[str, str]] | None:
+    def _build_messages(self) -> list[MessageParam] | None:
         """Build system + user messages from current roast state."""
         session = self._state.roast_session
         driver = self._state.driver
@@ -1431,51 +1521,35 @@ class RoastAIAgent:
             {"role": "user", "content": user_content},
         ]
 
-    async def _call_llm(self, messages: list[dict[str, str]]) -> dict[str, Any] | None:
-        """Call Claude and parse JSON response."""
+    async def _call_llm(self, messages: list[MessageParam]) -> dict[str, Any] | LiveFailure:
         try:
-            response = await self._client.messages.create(
-                model=self._model,
-                max_tokens=256,
-                system=SYSTEM_PROMPT + "\n\n" + format_calibration(self._batch_grams or 1200),
-                messages=messages,
-            )
+            expires = asyncio.get_running_loop().time() + LIVE_TIMEOUT
+            async with asyncio.timeout_at(expires):
+                response = await self._client.with_options(
+                    max_retries=0, timeout=LIVE_TIMEOUT
+                ).messages.create(
+                    model=self._model,
+                    max_tokens=LIVE_MAX_TOKENS,
+                    system=SYSTEM_PROMPT + "\n\n" + format_calibration(self._batch_grams or 1200),
+                    messages=messages,
+                )
+            if asyncio.get_running_loop().time() >= expires:
+                return LiveFailure.TIMEOUT
+            if response.stop_reason == "max_tokens":
+                return LiveFailure.LIMIT
+            if response.stop_reason != "end_turn":
+                return LiveFailure.PARSE
+            try:
+                data = json.loads(response_text(response), object_pairs_hook=_unique_fields)
+                return LiveDecision.model_validate(data).model_dump()
+            except (ValueError, TypeError, RecursionError):
+                return LiveFailure.PARSE
+        except (TimeoutError, anthropic.APITimeoutError):
+            return LiveFailure.TIMEOUT
+        except anthropic.APIError:
+            return LiveFailure.API
         except Exception:
-            _logger.warning("AI API call failed (model=%s)", self._model, exc_info=True)
-            return None
-
-        text = response_text(response)
-        return self._parse_json(text)
-
-    @staticmethod
-    def _parse_json(text: str) -> dict[str, Any] | None:
-        """Parse JSON from the model response, handling code fences."""
-        text = text.strip()
-
-        # Direct parse
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            pass
-
-        # Remove code fences
-        match = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", text, re.DOTALL)
-        if match:
-            try:
-                return json.loads(match.group(1).strip())
-            except json.JSONDecodeError:
-                pass
-
-        # Find JSON object
-        match = re.search(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", text, re.DOTALL)
-        if match:
-            try:
-                return json.loads(match.group(0))
-            except json.JSONDecodeError:
-                pass
-
-        _logger.debug("Failed to parse model response: %s", text[:200])
-        return None
+            return LiveFailure.INTERNAL
 
     def get_status(self) -> dict[str, Any]:
         """Return current AI agent status for the API."""
@@ -1492,4 +1566,6 @@ class RoastAIAgent:
             "operator_message_count": len(self._operator_messages),
             "prompt_available": self._last_prompt_snapshot is not None,
             "fallback_reason": self._fallback_reason,
+            "last_failure": self._last_failure,
+            "consecutive_auto_failures": self._auto_fail_count,
         }
