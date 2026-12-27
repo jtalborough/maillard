@@ -1245,9 +1245,10 @@ def _png_to_zpl_graphic(png_bytes: bytes) -> str:
     return "\n".join(zpl_lines)
 
 
-def build_zpl(data: LabelData, theme=None) -> str:
+def build_zpl(data: LabelData, theme=None, *, png_bytes: bytes | None = None) -> str:
     """Build ZPL by rendering the label as an image and converting to ^GFA graphic."""
-    png_bytes = build_preview_png(data, theme=theme)
+    if png_bytes is None:
+        png_bytes = build_preview_png(data, theme=theme)
     return _png_to_zpl_graphic(png_bytes)
 
 

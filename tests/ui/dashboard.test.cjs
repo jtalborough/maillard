@@ -11,7 +11,7 @@ function load(filename, name, ids, globals = {}) {
   }]));
   const document = { getElementById: id => nodes[id] || null };
   const source = fs.readFileSync(`src/maillard/web/static/js/${filename}.js`, 'utf8');
-  const module = vm.runInNewContext(`${source}\n${name}`, { document, ...globals });
+  const module = vm.runInNewContext(`${source}\n${name}`, { document, clearTimeout, setTimeout, ...globals });
   return [module, nodes];
 }
 
