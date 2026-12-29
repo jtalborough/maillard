@@ -164,6 +164,7 @@ async def test_legacy_label_reprints_from_saved_roast_drop(label_app, mongo_db):
         "_id": "legacy", "code": "K7Q2MX", "status": "completed", "bond_number": 27,
         "roasted_weight_grams": 500, "bags_packed": 1, "bag_weights_grams": [340],
     })
+    assert (await client.get("/api/roasts/legacy")).json()["label_jobs"] == []
     with patch("maillard.web.label_service.build_zpl", return_value="^XA^XZ") as zpl:
         response = await client.post("/api/labels/print", json={
             "roast_id": "legacy", "reprint": True, "override": True,
@@ -217,3 +218,104 @@ async def test_failed_transport_and_invalid_overrides_do_not_record_a_bag(label_
     saved = await Roast.get(roast.id)
     assert saved.bag_weights_grams == []
     assert saved.last_label_drop is None
+    assert [j["status"] for j in saved.label_jobs] == ["failed", "unknown", "failed", "failed"]
+    for job in saved.label_jobs:
+        invalid = {**body, "source_id": job["id"], "reprint": True}
+        assert (await client.post(print_url, json=invalid)).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_draft_history_and_exact_reprint(label_app):
+    client, state, lp, send = label_app
+    roast = await Roast(
+        code="K7Q2MX", status="completed", roasted_weight_grams=1100, bags_packed=3,
+        site_synced_at="2026-10-01", site_synced_code="K7Q2MX", site_published=True,
+    ).insert()
+    path = f"/api/labels/draft/{roast.id}"
+    detail = f"/api/roasts/{roast.id}"
+    draft = {
+        "coffee_name": "Example", "origin": "Hill", "drop_label": "RB007",
+        "roast_name": "ember", "flavor_notes": "pear", "style": "drop",
+    }
+    assert (await client.put(path, json=draft)).json()["status"] == "ok"
+    assert (await client.put(path, json={"drop_label": "!"})).status_code == 422
+    saved = (await client.get(detail)).json()
+    assert saved["label_draft"] == draft
+    assert saved["label_jobs"] == saved["bag_weights_grams"] == []
+    assert saved["bags_packed"] == 3 and saved["roast_name"] is None
+    lp.assert_not_called()
+    send.assert_not_called()
+
+    url = "/api/labels/print"
+    first = {
+        "roast_id": roast.id, "style": "drop", "overrides": draft,
+        "net_weight_grams": 350.9, "request_id": "first", "expected_bag": 1,
+    }
+    with patch("maillard.web.label_service.build_zpl", return_value="mock") as zpl:
+        assert (await client.post(url, json=first)).status_code == 200
+        original = zpl.call_args
+        assert (await client.post(url, json={**first, "expected_bag": 2})).status_code == 409
+        assert (await client.post(url, json={**first, "request_id": "stale"})).status_code == 409
+        send.assert_called_once()
+        second = {"roast_id": roast.id, "style": "bond", "net_weight_grams": 365}
+        assert (await client.post(url, json=second)).status_code == 200
+        await roast.set({"roast_name": "changed", "bond_number": 23})
+        copy = {**second, "reprint": True, "source_id": "first", "overrides": {"origin": "new"}}
+        assert (await client.post(url, json=copy)).status_code == 200
+        assert zpl.call_args.args == original.args
+        assert zpl.call_args.kwargs["png_bytes"] == original.kwargs["png_bytes"]
+        state.config.site_url = "https://other.example.org"
+        assert (await client.post(url, json=copy)).status_code == 409
+        assert send.call_count == 3
+
+    saved = (await client.get(detail)).json()
+    assert saved["bag_weights_grams"] == [350, 365]
+    assert saved["bags_packed"] == 3
+    jobs = saved["label_jobs"]
+    assert [j["bag"] for j in jobs] == [1, 2, 1]
+    assert all(j["status"] == "submitted" and j["at"] and "theme" not in j for j in jobs)
+    assert jobs[-1]["source_id"] == "first" and jobs[-1]["reprint"]
+    assert jobs[-1]["fields"] == jobs[0]["fields"]
+    assert jobs[0]["fields"]["flavor_notes"] == "pear"
+    assert jobs[0]["fields"]["roast_name"] == "ember"
+    assert (await client.get("/api/roasts")).json()[0]["label_status"] == "submitted"
+    assert await SyncOutbox.find_one(SyncOutbox.roast_id == roast.id) is None
+
+
+@pytest.mark.asyncio
+async def test_correct_recorded_bag_after_all_packed(label_app):
+    client, state, lp, send = label_app
+    roast = await Roast(
+        code="K7Q2MX", status="completed", roasted_weight_grams=720, bags_packed=2,
+        bag_weights_grams=[340], site_synced_at="2026-10-01", site_synced_code="K7Q2MX",
+        site_published=True,
+    ).insert()
+    url = "/api/labels/print"
+    first = {"roast_id": roast.id, "net_weight_grams": 365, "request_id": "original"}
+    original = (await client.post(url, json=first)).json()["label_jobs"][0]
+    correction = {
+        "roast_id": roast.id, "reprint": True, "correct_bag": 2, "source_id": "original",
+        "net_weight_grams": 100, "overrides": {"coffee_name": "Corrected", "drop_label": "RB005"},
+    }
+    assert (await client.post(url, json={**correction, "correct_bag": 1})).status_code == 409
+    assert (await client.post(url, json={**correction, "correct_bag": 3})).status_code == 409
+    await roast.set({"site_published": False})
+    assert (await client.post(url, json=correction)).json()["code"] == "not_published"
+    await roast.set({"site_published": True})
+    send.assert_called_once()
+    preview = (await client.post("/api/labels/preview", json=correction)).json()
+    assert preview["sync_ok"]
+    result = (await client.post(url, json=correction)).json()
+    assert result["label_jobs"][0] == original
+    changed = result["label_jobs"][1]
+    assert changed["correction"] and changed["bag"] == 2 and changed["grams"] == 365
+    assert changed["fields"]["coffee_name"] == "Corrected"
+    assert changed["fields"]["bond_number"] == 5
+    assert send.call_args_list[0] != send.call_args_list[1]
+    legacy = {"roast_id": roast.id, "reprint": True, "correct_bag": 1}
+    result = (await client.post(url, json=legacy)).json()
+    assert result["label_jobs"][-1]["grams"] == 340
+    assert len(result["label_jobs"]) == 3
+    saved = await Roast.get(roast.id)
+    assert saved.bag_weights_grams == [340, 365] and saved.bags_packed == 2
+    assert saved.last_label_drop.number is None

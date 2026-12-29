@@ -107,6 +107,15 @@ class LabelDrop(BaseModel):
     series: str | None
 
 
+class LabelDraft(BaseModel):
+    coffee_name: str = Field(default="", max_length=120)
+    origin: str = Field(default="", max_length=120)
+    drop_label: str = Field(default="", max_length=10)
+    style: str = Field(default="", max_length=100)
+    flavor_notes: str = Field(default="", max_length=1000)
+    roast_name: str = Field(default="", max_length=120)
+
+
 class Roast(Document):
     """Roast session document.
 
@@ -181,6 +190,8 @@ class Roast(Document):
     bags_packed: int | None = Field(default=None, ge=0)
     bag_weights_grams: list[float] = Field(default_factory=list)
     last_label_drop: LabelDrop | None = None
+    label_draft: LabelDraft | None = None
+    label_jobs: list[dict] = Field(default_factory=list)
     bag_size_grams: float = Field(default=340, gt=0, allow_inf_nan=False)
     drop_id: str | None = None
     green_deducted: bool = False

@@ -9,9 +9,11 @@ const History = {
   _labelConfigLoaded: false,
 
   async render(container) {
+    clearTimeout(this._labelPreviewTimer);
+    const view = this._view = Symbol();
     container.innerHTML = '<div class="text-slate-400 text-sm">Loading...</div>';
     this.data = await apiGet('/api/roasts') || [];
-    this._renderList(container);
+    if (view === this._view) this._renderList(container);
   },
 
   _renderList(container) {
@@ -46,6 +48,10 @@ const History = {
                 ${r.cupping_avg_total ? `<div class="text-xs text-amber-400">Cup ${r.cupping_avg_total.toFixed(1)}/60${r.cupping_count > 1 ? ` (${r.cupping_count})` : ''}</div>` : ''}
               </div>
             </div>
+            <button class="mt-2 text-xs text-amber-300 text-left" onclick="event.stopPropagation(); History.showDetail('${r.id}', true)">
+              Labels → ${this._progress(r.bags_packed, r.bag_weights_grams || [])}
+              ${r.label_status ? ' · Last job ' + this._esc(r.label_status) : ''}
+            </button>
           </div>`;
       });
       html += '</div>';
@@ -54,7 +60,9 @@ const History = {
     container.innerHTML = html;
   },
 
-  async showDetail(roastId) {
+  async showDetail(roastId, labels = false, correction = null) {
+    clearTimeout(this._labelPreviewTimer);
+    const view = this._view = Symbol();
     const container = document.getElementById('drawer-body');
     container.innerHTML = '<div class="text-slate-400 text-sm">Loading...</div>';
 
@@ -63,6 +71,7 @@ const History = {
       apiGet(`/api/roasts/${roastId}/sync`),
       this._ensureLabelConfig(),
     ]);
+    if (view !== this._view) return;
     if (!r || r.status === 'error') {
       container.innerHTML = '<div class="text-red-400 text-sm">Failed to load roast.</div>';
       return;
@@ -155,46 +164,13 @@ const History = {
           <canvas id="history-chart"></canvas>
         </div>
 
-        <!-- Label -->
-        <div class="border-t border-slate-700 pt-3">
-          <div class="flex justify-between items-center mb-2">
-            <div class="flex items-center gap-2">
-              <h4 class="text-xs font-semibold text-slate-400">LABEL</h4>
-              <select id="label-style" class="text-xs bg-slate-800 border border-slate-600 rounded px-1.5 py-0.5 text-slate-300">
-                <option value="">Loading...</option>
-              </select>
-            </div>
-            <div class="flex flex-wrap gap-1 items-center justify-end">
-              <button onclick="History.previewLabel('${r.id}')" class="text-xs bg-blue-700 hover:bg-blue-600 text-white px-2 py-0.5 rounded">Preview</button>
-              <button id="btn-print-anyway" class="text-xs underline disabled:opacity-40" disabled>Print anyway</button>
-              <label for="label-net-weight" class="text-xs text-slate-400">Bag net weight (g)</label>
-              <input id="label-net-weight" type="number" min="50" max="2000" step="any" inputmode="decimal" autofocus
-                class="w-24 bg-slate-800 border border-slate-600 rounded px-2 py-0.5 text-sm text-slate-200" />
-              <button id="btn-print-label" class="text-xs bg-amber-700 hover:bg-amber-600 text-white px-2 py-0.5 rounded disabled:opacity-40 disabled:cursor-not-allowed" disabled title="Enter bag net weight in grams">Print</button>
-              <button id="btn-preview-last" class="text-xs text-slate-300 px-2 py-0.5 disabled:opacity-40" disabled>Preview last</button>
-              <button id="btn-reprint-label" class="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-2 py-0.5 rounded disabled:opacity-40 disabled:cursor-not-allowed" disabled>Reprint last</button>
-              <button onclick="History.generateLabel('${r.id}')" class="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-2 py-0.5 rounded">Text</button>
-            </div>
-          </div>
-          <p class="text-xs text-slate-500 mb-1">Coffee only, tare the bag</p>
-          <p id="label-bag-progress" class="text-xs text-slate-300 mb-2"></p>
-          <p id="label-print-readiness" class="text-xs text-slate-300" aria-live="polite"></p>
-          <p id="label-print-result" class="text-xs text-slate-300" role="status"></p>
-          <label class="text-xs"><input type="checkbox" ${r.published ? 'checked' : ''} onchange="History.publishOnSite('${r.id}', this.checked)"> Publish on site</label>
-          <div id="label-preview" class="hidden mb-2">
-            <img id="label-preview-img" class="w-full rounded border border-slate-600" alt="Label preview" />
-            <div id="label-qr-url" class="text-xs break-all"></div>
-            <p id="label-preview-error" class="text-xs text-red-400" role="status"></p>
-          </div>
-          <div id="label-output" class="hidden">
-            <textarea id="label-text" rows="6" readonly class="w-full bg-slate-800 border border-amber-700/50 rounded px-2 py-1.5 text-sm text-slate-200 font-mono"></textarea>
-            <button onclick="History.copyLabel()" class="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-2 py-1 rounded mt-1">Copy to Clipboard</button>
-          </div>
-        </div>
-
+        <section id="labels" class="space-y-2">
+          <h3 class="text-sm font-semibold">Bag labels</h3>
+          <p id="label-bag-progress" class="text-xs text-slate-300"></p>
+          <div id="label-history" class="space-y-2 text-xs break-words max-h-64 overflow-y-auto"></div>
         <!-- Label Settings -->
         <div class="border-t border-slate-700 pt-3">
-          <h4 class="text-xs font-semibold text-slate-400 mb-2">LABEL SETTINGS</h4>
+          <h4 id="draft-title" class="text-xs font-semibold text-amber-300 mb-2">${correction ? `EDIT COPY · BAG ${correction.bag} · ${correction.grams} g` : 'EDIT LABEL DRAFT'}</h4>
           <div class="grid grid-cols-2 gap-2">
             <div>
               <label for="label-title-override" class="text-xs text-slate-400">Label Title</label>
@@ -208,43 +184,85 @@ const History = {
                 value="${this._esc(r.coffee?.origin || '')}"
                 class="w-full bg-slate-800 border border-slate-600 rounded px-2 py-1 text-sm mt-0.5" />
             </div>
-            <p class="col-span-2 text-xs text-slate-400">Applies to preview/print only; edit the coffee in Coffees to change it permanently.</p>
+            <p class="col-span-2 text-xs text-slate-400">${correction ? (correction.id ? 'Editing a copy. The original label and bag weight stay unchanged.' : 'Legacy reconstruction from current settings. Original fields unavailable.') : 'Draft edits apply to preview and new bags. Saving a draft never prints or changes the coffee.'}</p>
             <div>
               <label for="label-drop-override" class="text-xs text-slate-400">Label drop override</label>
               <input id="label-drop-override" type="text" maxlength="10"
                 placeholder="${this._esc(this._dropLabelValue(r) || 'Optional')}"
                 class="w-full bg-slate-800 border border-slate-600 rounded px-2 py-1 text-sm mt-0.5" />
-              <p class="text-xs text-slate-500">Blank uses the saved roast drop. Last-label actions use the last submitted drop when available.</p>
+              <p class="text-xs text-slate-500">Blank keeps the ${correction?.id ? 'original label' : 'saved roast'} drop.</p>
             </div>
-            <div>
-              <label for="label-bond-number" class="text-xs text-slate-400">Saved roast drop #</label>
+            <div class="${correction ? 'hidden' : ''}">
+              <label for="label-bond-number" class="text-xs text-slate-400">Roast drop # (update separately)</label>
               <input id="label-bond-number" type="text" maxlength="10" placeholder="004 or RB001"
                 autocapitalize="characters" spellcheck="false" autocomplete="off"
                 value="${this._esc(this._dropLabelValue(r))}"
                 class="w-full bg-slate-800 border border-slate-600 rounded px-2 py-1 text-sm mt-0.5" />
             </div>
             <div>
-              <label class="text-xs text-slate-400">Flavor Notes</label>
-              <input id="label-flavor-notes" type="text" placeholder="citrus, floral, honey"
+              <label for="label-flavor-notes" class="text-xs text-slate-400">Flavor Notes</label>
+              <input id="label-flavor-notes" type="text" maxlength="1000" placeholder="citrus, floral, honey"
                 value="${this._esc((r.flavor_notes || []).join(', '))}"
                 class="w-full bg-slate-800 border border-slate-600 rounded px-2 py-1 text-sm mt-0.5" />
             </div>
             <div>
-              <label class="text-xs text-slate-400">Roast Name</label>
+              <label for="label-roast-name" class="text-xs text-slate-400">Roast Name</label>
               <div class="flex gap-1 mt-0.5">
-                <input id="label-roast-name" type="text" placeholder="bold-ember-drift"
+                <input id="label-roast-name" type="text" maxlength="120" placeholder="bold-ember-drift"
                   value="${this._esc(r.roast_name || '')}"
-                  class="flex-1 bg-slate-800 border border-slate-600 rounded px-2 py-1 text-sm" />
-                <button onclick="History.regenerateName('${r.id}')" class="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-1.5 py-1 rounded" title="Generate new name">↻</button>
+                  class="min-w-0 flex-1 bg-slate-800 border border-slate-600 rounded px-2 py-1 text-sm" />
+                <button ${correction ? 'hidden' : ''} onclick="History.regenerateName('${r.id}')" class="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-1.5 py-1 rounded" title="Generate new name">↻</button>
               </div>
             </div>
           </div>
-          <div class="flex items-center gap-2 mt-2">
-            <button onclick="History.saveLabelSettings('${r.id}')" class="text-xs bg-amber-700 hover:bg-amber-600 text-white px-2 py-1 rounded">Save Label Settings</button>
+          <div class="flex items-center flex-wrap gap-2 mt-2">
+            <button id="save-draft" class="text-xs rounded bg-blue-700 px-2 py-1">${correction ? 'Back to new bag draft' : 'Save label draft'}</button>
+            <span id="draft-state" class="text-xs text-slate-300" role="status"></span>
+          </div>
+          <div class="${correction ? 'hidden' : 'flex'} flex-wrap items-center gap-2 mt-2">
+            <button onclick="History.saveLabelSettings('${r.id}')" class="text-xs bg-amber-700 hover:bg-amber-600 text-white px-2 py-1 rounded">Update roast drop, flavor notes &amp; name</button>
             <span id="label-settings-msg" class="text-xs text-green-400 hidden">Saved!</span>
           </div>
         </div>
 
+        <!-- Label -->
+        <div class="border-t border-slate-700 pt-3">
+          <div class="space-y-2 mb-2">
+            <div class="flex items-center gap-2">
+              <h4 class="text-xs font-semibold text-slate-400">STYLE</h4>
+              <select id="label-style" aria-label="Label style" class="min-w-0 text-xs bg-slate-800 border border-slate-600 rounded px-1.5 py-0.5 text-slate-300">
+                <option value="">Loading...</option>
+              </select>
+            </div>
+            <div class="flex flex-wrap gap-1 items-center">
+              <button onclick="History.previewLabel('${r.id}')" class="text-xs bg-blue-700 hover:bg-blue-600 text-white px-2 py-0.5 rounded">${correction ? 'Preview correction' : 'Preview draft'}</button>
+              <button id="btn-print-anyway" class="text-xs underline disabled:opacity-40" disabled>Print anyway</button>
+              <label for="label-net-weight" class="text-xs text-slate-400">Bag net weight (g)</label>
+              <input id="label-net-weight" type="number" min="50" max="2000" step="any" inputmode="decimal"
+                class="w-24 bg-slate-800 border border-slate-600 rounded px-2 py-0.5 text-sm text-slate-200" />
+              <button id="btn-print-label" class="text-xs bg-amber-700 hover:bg-amber-600 text-white px-2 py-0.5 rounded disabled:opacity-40 disabled:cursor-not-allowed" disabled title="Enter bag net weight in grams">Print next bag</button>
+              <button id="btn-preview-last" class="text-xs text-slate-300 px-2 py-0.5 disabled:opacity-40" disabled>Preview last</button>
+              <button id="btn-reprint-label" class="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-2 py-0.5 rounded disabled:opacity-40 disabled:cursor-not-allowed" disabled>Reprint last</button>
+              <button onclick="History.generateLabel('${r.id}')" class="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-2 py-0.5 rounded">Roast text</button>
+            </div>
+          </div>
+          <p class="text-xs text-slate-500 mb-1">Coffee only, tare the bag</p>
+          <p id="label-print-readiness" class="text-xs text-slate-300" aria-live="polite"></p>
+          <p id="label-print-result" class="text-xs text-slate-300" role="status"></p>
+          <label class="text-xs"><input type="checkbox" ${r.published ? 'checked' : ''} onchange="History.publishOnSite('${r.id}', this.checked)"> Publish on site</label>
+          <div id="label-preview" class="hidden mb-2">
+            <p id="preview-title" class="text-sm text-amber-300"></p>
+            <img id="label-preview-img" class="w-full rounded border border-slate-600" alt="Label preview" />
+            <div id="label-qr-url" class="text-xs break-all"></div>
+            <p id="label-preview-error" class="text-xs text-red-400" role="status"></p>
+          </div>
+          <div id="label-output" class="hidden">
+            <textarea id="label-text" rows="6" readonly class="w-full bg-slate-800 border border-amber-700/50 rounded px-2 py-1.5 text-sm text-slate-200 font-mono"></textarea>
+            <button onclick="History.copyLabel()" class="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-2 py-1 rounded mt-1">Copy to Clipboard</button>
+          </div>
+        </div>
+
+        </section>
         <!-- Notes -->
         <div>
           <label class="text-xs text-slate-400">Notes</label>
@@ -267,24 +285,24 @@ const History = {
     this._bagWeights = Array.isArray(r.bag_weights_grams) ? r.bag_weights_grams : [];
     this._bagsPacked = Number.isFinite(r.bags_packed) ? r.bags_packed : null;
     this._printReadiness = null;
+    this._jobs = r.label_jobs || [];
+    this._roastId = r.id;
+    this._lastDrop = r.last_label_drop;
+    this._loadLabelStyles();
+    this._correction = correction;
+    this._initDraft(r);
     this._previewLast = false;
     this._renderBagProgress();
     this._applyPrintEnabled();
 
     document.getElementById('btn-print-label').addEventListener('click', () => this.printLabel(r.id));
     document.getElementById('btn-print-anyway').addEventListener('click', () => this.printAnyway(r.id));
-    document.getElementById('btn-preview-last').addEventListener('click', () => this.previewLabel(r.id, true));
+    document.getElementById('btn-preview-last').addEventListener('click', () => this.previewLabel(r.id, this._lastSource()));
     document.getElementById('btn-reprint-label').addEventListener('click', () => {
-      if (this._printReadiness?.sync_ok) this.printLabel(r.id, false, true);
-      else this.printAnyway(r.id, true);
+      this._reprint(r.id, this._lastSource());
     });
     const weightInput = document.getElementById('label-net-weight');
     if (weightInput) {
-      weightInput.addEventListener('input', () => {
-        this._applyPrintEnabled();
-        clearTimeout(this._labelPreviewTimer);
-        this._labelPreviewTimer = setTimeout(() => this.previewLabel(r.id), 400);
-      });
       weightInput.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter') return;
         event.preventDefault();
@@ -292,7 +310,7 @@ const History = {
         const btn = document.getElementById('btn-print-label');
         if (btn && !btn.disabled) this.printLabel(r.id);
       });
-      weightInput.focus();
+      if (labels) document.getElementById(correction ? 'draft-title' : 'labels').scrollIntoView();
     }
 
     // Draw curve chart
@@ -300,32 +318,102 @@ const History = {
 
     this._updatePrintButton(r.id);
 
-    // Load label styles into dropdown, then auto-preview
-    this._loadLabelStyles(r.id);
-
-    // Auto-preview when label style changes
-    const styleSel = document.getElementById('label-style');
-    if (styleSel) {
-      styleSel.addEventListener('change', () => this.previewLabel(r.id, this._previewLast));
-    }
-
-    clearTimeout(this._labelPreviewTimer);
-    for (const id of ['label-title-override', 'label-origin-override', 'label-drop-override']) {
-      document.getElementById(id)?.addEventListener('input', () => {
-        clearTimeout(this._labelPreviewTimer);
-        this._labelPreviewTimer = setTimeout(() => this.previewLabel(r.id, this._previewLast), 400);
-      });
-    }
+    this.previewLabel(r.id);
 
     // Render cuppings
     Cuppings.renderList(r.cuppings || [], r.id);
   },
 
+  _draftInputs: {
+    coffee_name: 'label-title-override', origin: 'label-origin-override',
+    drop_label: 'label-drop-override', flavor_notes: 'label-flavor-notes',
+    roast_name: 'label-roast-name', style: 'label-style',
+  },
+
   _getLabelOverrides() {
-    return {
-      coffee_name: document.getElementById('label-title-override')?.value || '',
-      origin: document.getElementById('label-origin-override')?.value || '',
-      drop_label: document.getElementById('label-drop-override')?.value || '',
+    return Object.fromEntries(Object.entries(this._draftInputs).map(([key, id]) =>
+      [key, document.getElementById(id)?.value || '']));
+  },
+
+  _initDraft(r) {
+    const copy = this._correction;
+    const key = `maillard:label:${r.id}` + (copy ? `:copy:${copy.bag}:${copy.id || 'legacy'}` : '');
+    const state = document.getElementById('draft-state');
+    const save = document.getElementById('save-draft');
+    const weight = document.getElementById('label-net-weight');
+    const bond = document.getElementById('label-bond-number');
+    let local;
+    try { local = JSON.parse(localStorage.getItem(key)); } catch {}
+    const f = copy?.fields;
+    const draft = local?.draft || (f ? {
+      coffee_name: f.coffee_name || '', origin: f.origin || '', style: copy.style,
+      drop_label: this._dropLabelValue(f), roast_name: f.roast_name || '', flavor_notes: f.flavor_notes || '',
+    } : r.label_draft);
+    if (local?.bag === this._bagWeights.length) weight.value = local.weight || '';
+    if (copy) {
+      weight.disabled = true;
+      weight.value = copy.grams;
+    }
+    if (local?.bond != null) bond.value = local.bond;
+    const bondState = document.getElementById('label-settings-msg');
+    const showBondState = () => {
+      bondState.classList.toggle('hidden', bond.value === this._dropLabelValue(r));
+      bondState.textContent = 'Roast drop has unsaved changes';
+    };
+    showBondState();
+    state.textContent = local?.draft ? 'Unsaved edits restored from this browser'
+      : copy ? 'Separate copy · edits kept in this browser' : r.label_draft ? 'Saved draft' : 'Using roast defaults';
+    const cache = (pending) => {
+      try {
+        localStorage.setItem(key, JSON.stringify({
+          draft: pending, bag: this._bagWeights.length, weight: weight.value,
+          bond: bond.value === this._dropLabelValue(r) ? null : bond.value,
+        }));
+        return true;
+      } catch { return false; }
+    };
+    let pending = local?.draft;
+    const edit = (event) => {
+      if (event.target !== weight && event.target !== bond) pending = this._getLabelOverrides();
+      const cached = cache(pending);
+      if (pending) state.textContent = copy ? 'Copy edited · kept in this browser' : 'Unsaved edits · kept in this browser';
+      if (!cached) state.textContent = copy ? 'Copy unavailable after leaving this page' : 'Browser storage unavailable · save before leaving';
+      if (event.target === bond) return showBondState();
+      this._applyPrintEnabled();
+      clearTimeout(this._labelPreviewTimer);
+      this._labelPreviewTimer = setTimeout(() => {
+        if (state.isConnected) this.previewLabel(r.id);
+      }, 400);
+    };
+    for (const [name, id] of Object.entries(this._draftInputs)) {
+      const input = document.getElementById(id);
+      if (draft?.[name] != null) input.value = draft[name];
+      input.addEventListener(name === 'style' ? 'change' : 'input', edit);
+    }
+    weight.addEventListener('input', edit);
+    bond.addEventListener('input', edit);
+    this._onRoastSaved = (result) => {
+      r.bond_number = result.bond_number;
+      r.drop_series = result.drop_series;
+      cache(pending);
+    };
+    if (copy) {
+      save.onclick = () => this.showDetail(r.id, true);
+      return;
+    }
+    save.onclick = async () => {
+      const snapshot = this._getLabelOverrides();
+      save.disabled = true;
+      state.textContent = 'Saving draft…';
+      const result = await apiPut(`/api/labels/draft/${r.id}`, snapshot);
+      save.disabled = false;
+      if (!state.isConnected || JSON.stringify(snapshot) !== JSON.stringify(this._getLabelOverrides())) return;
+      if (result?.status === 'ok') {
+        pending = null;
+        state.textContent = cache(null) ? 'Draft saved' : 'Saved · browser cache unavailable';
+      } else {
+        state.textContent = result?.error || (typeof result?.detail === 'string' ? result.detail : 'Draft save failed · try again');
+      }
     };
   },
 
@@ -353,10 +441,9 @@ const History = {
     this._labelConfigLoaded = true;
   },
 
-  async _loadLabelStyles(roastId) {
+  _loadLabelStyles() {
     const sel = document.getElementById('label-style');
     if (!sel) return;
-    await this._ensureLabelConfig();
     if (!this.labelStyles.length) {
       sel.innerHTML = '<option value="">Classic</option>';
     } else {
@@ -364,8 +451,6 @@ const History = {
         `<option value="${s.id}" title="${this._esc(s.description)}"${s.id === 'drop' ? ' selected' : ''}>${this._esc(s.name)}</option>`
       ).join('');
     }
-    // Trigger initial preview after styles are loaded
-    if (roastId) this.previewLabel(roastId);
   },
 
   _netWeightGrams() {
@@ -378,18 +463,80 @@ const History = {
     return grams;
   },
 
+  _progress(packed, weights) {
+    const count = weights.length;
+    return `${packed ?? '?'} packed · ${count} bag labels recorded · ${packed == null ? '?' : Math.max(0, packed - count)} remaining`;
+  },
+
+  _lastSource() {
+    return this._jobs?.findLast(j => j.bag === this._bagWeights.length && j.status === 'submitted') || true;
+  },
+
+  _reprint(id, source) {
+    const message = source === true ? 'Original fields unavailable. Recreate the last weight using current settings?'
+      : `Reprint bag ${source.bag} from its saved label? Bag count and stock stay unchanged.`;
+    if (!confirm(message)) return;
+    if (this._printReadiness?.sync_ok) this.printLabel(id, false, source);
+    else this.printAnyway(id, source);
+  },
+
+  _editCopyButton(source) {
+    const edit = document.createElement('button');
+    edit.className = 'text-blue-300 mr-3 py-1';
+    edit.textContent = source.id ? 'Edit as copy' : 'Reconstruct this bag';
+    edit.onclick = () => this.showDetail(this._roastId, true, source);
+    return edit;
+  },
+
   _renderBagProgress() {
     const el = document.getElementById('label-bag-progress');
     if (!el) return;
-    const weights = this._bagWeights || [];
-    const packed = this._bagsPacked;
-    const parts = [];
-    if (packed != null) {
-      const n = weights.length >= packed ? packed : weights.length + 1;
-      parts.push(`Bag ${n} of ${packed}`);
+    el.textContent = this._progress(this._bagsPacked, this._bagWeights);
+    const history = document.getElementById('label-history');
+    if (!history) return;
+    const legacy = this._lastSource() === true && this._bagWeights.length;
+    document.getElementById('btn-reprint-label').textContent = legacy ? 'Recreate last' : 'Reprint last';
+    document.getElementById('btn-preview-last').textContent = legacy ? 'Preview recreation' : 'Preview last';
+    history.textContent = this._jobs.length ? 'Submitted means sent to the printer or queue. Check physical output.'
+      : 'No detailed jobs recorded.';
+    this._bagWeights.forEach((grams, i) => {
+      if (this._jobs.some(j => !j.reprint && j.bag === i + 1 && j.status === 'submitted')) return;
+      const row = document.createElement('div');
+      const drop = i + 1 === this._bagWeights.length ? this._lastDrop : null;
+      row.textContent = `Bag ${i + 1} · ${grams} g · Legacy record · time and full label unavailable`
+        + (drop?.number ? ` · Drop ${drop.series || ''}${String(drop.number).padStart(3, '0')}` : '');
+      row.append(this._editCopyButton({bag: i + 1, grams}));
+      history.append(row);
+    });
+    for (const job of [...this._jobs].reverse()) {
+      const row = document.createElement('div');
+      row.className = 'rounded bg-slate-800 p-2 space-y-1 break-all';
+      const f = job.fields;
+      const title = document.createElement('p');
+      title.className = job.status === 'submitted' ? 'text-green-400' : 'text-amber-300';
+      title.textContent = `Bag ${job.bag} · ${job.grams} g · ${job.correction ? 'Correction · ' : job.reprint ? 'Reprint · ' : ''}${job.status} · ${job.transport} · ${new Date(job.at).toLocaleString()}`;
+      const description = document.createElement('p');
+      description.textContent = [f.coffee_name, f.origin, f.roast_name, f.flavor_notes,
+        f.bond_number ? 'Drop ' + (f.drop_series || '') + String(f.bond_number).padStart(3, '0') : '',
+        job.style, f.weight_display, f.qr_url, job.override ? 'QR check skipped' : ''].filter(Boolean).join(' · ');
+      row.append(title, description);
+      if (job.status === 'submitted') {
+        const preview = document.createElement('button');
+        preview.className = 'text-blue-300 mr-3 py-1';
+        preview.textContent = 'Preview saved label';
+        preview.onclick = () => {
+          this.previewLabel(this._roastId, job);
+          document.getElementById('label-preview').scrollIntoView();
+        };
+        const print = document.createElement('button');
+        print.className = 'text-amber-300 disabled:opacity-40 py-1';
+        print.dataset.reprint = 'true';
+        print.textContent = 'Reprint exact label';
+        print.onclick = () => this._reprint(this._roastId, job);
+        row.append(preview, this._editCopyButton(job), print);
+      }
+      history.append(row);
     }
-    if (weights.length) parts.push(weights.map((grams) => `${Math.floor(Number(grams))} g`).join(', '));
-    el.textContent = parts.join(' · ');
   },
 
   _applyPrintEnabled() {
@@ -397,7 +544,9 @@ const History = {
     if (!btn) return;
     const readiness = this._printReadiness;
     const printed = this._bagWeights.length;
-    const full = this._bagsPacked != null && printed >= this._bagsPacked;
+    const full = !this._correction && this._bagsPacked != null && printed >= this._bagsPacked;
+    btn.textContent = this._correction ? `Print corrected label · bag ${this._correction.bag}`
+      : full ? 'Print next bag' : `Print next bag (#${printed + 1})`;
     const busy = btn.dataset.busy === 'true';
     const reason = !readiness ? 'Checking print readiness…'
       : readiness.error ? readiness.error
@@ -412,6 +561,9 @@ const History = {
     const anyway = document.getElementById('btn-print-anyway');
     anyway.disabled = busy || !!(reason || bagReason) || !syncReason;
     document.getElementById('btn-reprint-label').disabled = busy || !!reason || printed < 1;
+    for (const button of document.querySelectorAll?.('[data-reprint]') || []) {
+      button.disabled = busy || !!reason;
+    }
     document.getElementById('btn-preview-last').disabled = printed < 1;
     document.getElementById('label-print-readiness').textContent = [reason || bagReason, syncReason].filter(Boolean).join(' ');
   },
@@ -421,6 +573,18 @@ const History = {
     if (!btn) return;
     const readiness = await apiGet(`/api/labels/print-readiness/${roastId}`);
     if (btn !== document.getElementById('btn-print-label')) return;
+    if (readiness?.label_jobs) {
+      const changed = this._bagWeights.length !== readiness.bag_weights_grams.length;
+      this._jobs = readiness.label_jobs;
+      this._bagWeights = readiness.bag_weights_grams;
+      this._bagsPacked = readiness.bags_packed;
+      if (changed && !this._correction) {
+        const weight = document.getElementById('label-net-weight');
+        weight.value = '';
+        weight.dispatchEvent(new Event('input'));
+      }
+      this._renderBagProgress();
+    }
     this._printReadiness = readiness || { error: 'Unable to check print readiness.' };
     this._applyPrintEnabled();
   },
@@ -429,6 +593,11 @@ const History = {
     const previewContainer = document.getElementById('label-preview');
     const previewImg = document.getElementById('label-preview-img');
     if (!previewContainer || !previewImg) return;
+    clearTimeout(this._labelPreviewTimer);
+    const title = document.getElementById('preview-title');
+    if (title) title.textContent = !reprint && this._correction ? `Correction · bag ${this._correction.bag}`
+      : !reprint ? 'Draft preview' : reprint === true
+      ? 'Recreated preview · original fields unavailable' : `Saved label · bag ${reprint.bag} · ${new Date(reprint.at).toLocaleString()}`;
     this._previewLast = reprint;
     const request = Symbol();
     this._previewRequest = request;
@@ -454,9 +623,13 @@ const History = {
   },
 
   _labelRequest(roastId, reprint) {
+    if (reprint?.id) return { roast_id: roastId, reprint: true, source_id: reprint.id };
     const body = {
       roast_id: roastId, style: this._getSelectedStyle(), overrides: this._getLabelOverrides(), reprint,
     };
+    if (!reprint && this._correction) {
+      return {...body, reprint: true, correct_bag: this._correction.bag, source_id: this._correction.id};
+    }
     const grams = this._netWeightGrams();
     if (!reprint && grams != null) body.net_weight_grams = grams;
     return body;
@@ -482,6 +655,8 @@ const History = {
     const btn = document.getElementById('btn-print-label');
     const trigger = document.getElementById(reprint ? 'btn-reprint-label' : override ? 'btn-print-anyway' : 'btn-print-label');
     if (!trigger || trigger.disabled) return;
+    if (!reprint && this._correction && !confirm(`Send correction for bag ${this._correction.bag} at ${this._correction.grams} g? No new bag will be counted.`)) return;
+    if (this._jobs?.at(-1)?.status === 'unknown' && !confirm('Previous outcome unknown. Have you checked the printer and queue for duplicates?')) return;
     const status = document.getElementById('label-print-result');
     btn.dataset.busy = 'true';
     status.className = 'text-xs text-slate-300';
@@ -489,6 +664,8 @@ const History = {
     this._applyPrintEnabled();
 
     const body = { ...this._labelRequest(roastId, reprint), override };
+    if (!body.reprint) body.expected_bag = this._bagWeights.length + 1;
+    if (globalThis.crypto) body.request_id = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
     try {
       const result = await apiPost('/api/labels/print', body);
       if (btn !== document.getElementById('btn-print-label')) return;
@@ -496,12 +673,14 @@ const History = {
         status.className = result.warning ? 'text-xs text-amber-400' : 'text-xs text-green-400';
         status.textContent = [result.message, result.warning].filter(Boolean).join('. ');
         if (Array.isArray(result.bag_weights_grams)) {
+          this._jobs = result.label_jobs || [];
           this._bagWeights = result.bag_weights_grams;
           this._renderBagProgress();
         }
-        if (!reprint && !result.warning) {
+        if (!body.reprint && !result.warning) {
           const input = document.getElementById('label-net-weight');
           if (this._netWeightGrams() === body.net_weight_grams) input.value = '';
+          input.dispatchEvent?.(new Event('input'));
           input.focus();
         }
       } else {
@@ -509,10 +688,10 @@ const History = {
         status.textContent = result?.error || 'Could not confirm submission. Check the printer before retrying.';
       }
     } finally {
-      btn.dataset.busy = 'false';
       if (btn === document.getElementById('btn-print-label')) {
-        this._applyPrintEnabled();
         await this._updatePrintButton(roastId);
+        btn.dataset.busy = 'false';
+        this._applyPrintEnabled();
       }
     }
   },
@@ -661,11 +840,12 @@ const History = {
       roast_name: roastNameVal || null,
     };
 
-    const result = await apiPut(`/api/roasts/${roastId}`, payload);
     const msg = document.getElementById('label-settings-msg');
-    if (result && result.status === 'error') {
+    const result = await apiPut(`/api/roasts/${roastId}`, payload);
+    if (!msg?.isConnected) return;
+    if (!result?.id) {
       if (msg) {
-        msg.textContent = result.error || 'Could not save drop';
+        msg.textContent = result?.error || 'Could not update roast';
         msg.classList.remove('hidden', 'text-green-400');
         msg.classList.add('text-red-400');
       }
@@ -676,10 +856,13 @@ const History = {
         msg.textContent = 'Saved!';
         msg.classList.remove('hidden', 'text-red-400');
         msg.classList.add('text-green-400');
-        setTimeout(() => msg.classList.add('hidden'), 2000);
+        setTimeout(() => { if (msg.textContent === 'Saved!') msg.classList.add('hidden'); }, 2000);
       }
       const input = document.getElementById('label-bond-number');
-      if (input) input.value = this._dropLabelValue(result);
+      if (input && input.value.trim() === bondVal) {
+        input.value = this._dropLabelValue(result);
+        this._onRoastSaved(result);
+      }
       const override = document.getElementById('label-drop-override');
       if (override) override.placeholder = this._dropLabelValue(result) || 'Optional';
       const previewContainer = document.getElementById('label-preview');
@@ -697,6 +880,7 @@ const History = {
   },
 
   async saveWeights(roastId) {
+    const msg = document.getElementById('roast-weights-msg');
     const g = document.getElementById('roast-green-weight').value;
     const r = document.getElementById('roast-roasted-weight').value;
     const result = await apiPost(`/api/roasts/${roastId}/weights`, {
@@ -706,8 +890,7 @@ const History = {
       bag_size_grams: Number(document.getElementById('roast-bag-size').value),
       drop_id: document.getElementById('roast-drop-id').value.trim() || null,
     });
-    const msg = document.getElementById('roast-weights-msg');
-    if (!msg) return;
+    if (!msg?.isConnected) return;
     msg.classList.remove('hidden');
     if (result && result.status === 'ok') {
       msg.className = 'text-xs text-green-400';
@@ -727,17 +910,20 @@ const History = {
   },
 
   async regenerateName(roastId) {
+    const input = document.getElementById('label-roast-name');
+    const old = input.value;
     const result = await apiPost(`/api/roasts/${roastId}/regenerate-name`);
     if (result && result.status === 'ok' && result.roast_name) {
-      const input = document.getElementById('label-roast-name');
-      if (input) input.value = result.roast_name;
+      if (!input.isConnected || input.value !== old) return;
+      input.value = result.roast_name;
+      input.dispatchEvent(new Event('input'));
     }
   },
 
   async syncNow(roastId) {
     const result = await apiPost(`/api/roasts/${roastId}/sync`, {});
     App.logEvent(result.error || `Site sync: ${result.sync_status}`, result.error ? 'text-red-400' : 'text-green-400');
-    await this.showDetail(roastId);
+    if (this._roastId === roastId && document.getElementById('labels')) await this.showDetail(roastId, true, this._correction);
   },
 
   async saveNotes(roastId) {

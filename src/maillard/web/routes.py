@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from datetime import UTC, datetime
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from subprocess import TimeoutExpired
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -21,7 +23,7 @@ from maillard.db.converters import (
     roast_to_response,
     roast_to_response_with_curve,
 )
-from maillard.db.models import PresaleDrop, Profile, Roast, RoastStatus
+from maillard.db.models import LabelDraft, PresaleDrop, Profile, Roast, RoastStatus
 from maillard.db.repository import (
     CoffeeRepository,
     CuppingRepository,
@@ -1219,6 +1221,7 @@ def create_router() -> APIRouter:
         results = []
         for r in roasts:
             d = roast_to_response(r).model_dump()
+            d["label_status"] = r.label_jobs[-1]["status"] if r.label_jobs else None
             # Load related entities separately
             coffee = await coffee_repo.get_by_id(r.coffee_id) if r.coffee_id else None
             profile = await profile_repo.get_by_id(r.profile_id) if r.profile_id else None
@@ -1323,6 +1326,9 @@ def create_router() -> APIRouter:
         if roast is None:
             return {"status": "error", "error": "Roast not found"}
         d = roast_to_response_with_curve(roast).model_dump()
+        d["label_draft"] = roast.label_draft
+        d["label_jobs"] = _job_history(roast)
+        d["last_label_drop"] = roast.last_label_drop
         # Load related entities
         coffee = await coffee_repo.get_by_id(roast.coffee_id) if roast.coffee_id else None
         profile = await profile_repo.get_by_id(roast.profile_id) if roast.profile_id else None
@@ -1367,6 +1373,7 @@ def create_router() -> APIRouter:
         deleted = await repo.delete(roast_id)
         if not deleted:
             return {"status": "error", "error": "Roast not found"}
+        await _label_images().delete_many({"roast_id": roast_id})
         return {"status": "deleted", "id": roast_id}
 
     @router.post("/roasts/{roast_id}/weights")
@@ -1895,11 +1902,84 @@ def create_router() -> APIRouter:
             for t in themes.values()
         ]
 
+    @router.put("/labels/draft/{roast_id}")
+    async def save_label_draft(request: Request, roast_id: str, draft: LabelDraft):
+        _get_state(request)
+        try:
+            parse_drop_label(draft.drop_label)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if draft.style and draft.style not in _get_label_themes(request):
+            raise HTTPException(422, "Unknown label style")
+        saved = await Roast.get_motor_collection().update_one(
+            {"_id": roast_id}, {"$set": {"label_draft": draft.model_dump()}}
+        )
+        if not saved.matched_count:
+            raise HTTPException(404, "Roast not found")
+        return {"status": "ok"}
+
+    def _job_history(roast):
+        return [{k: v for k, v in job.items() if k not in ("theme", "image_id")} for job in roast.label_jobs]
+
+    def _label_images():
+        return Roast.get_motor_collection().database["label_images"]
+
+    async def _resolve_label(request, body, result, *, required):
+        from maillard.web.label_service import build_preview_png
+        from maillard.web.label_styles import LabelTheme
+
+        roast = result["roast"]
+        reprint = body.get("reprint") is True
+        correction = "correct_bag" in body
+        bag = len(roast.bag_weights_grams) + int(not reprint)
+        data = result["label_data"]
+        source = None
+        if "source_id" in body:
+            source = next((j for j in roast.label_jobs if j["id"] == body["source_id"]), None)
+            if not reprint or not source or source["status"] != "submitted":
+                raise HTTPException(409, "Select a submitted label for this roast")
+            data = LabelData(**source["fields"])
+            if (required or correction) and data.qr_url != result["qr_url"]:
+                raise HTTPException(409, "Historical QR differs from the current roast URL")
+        if correction:
+            bag = body["correct_bag"]
+            if not reprint or type(bag) is not int or not 1 <= bag <= len(roast.bag_weights_grams):
+                raise HTTPException(409, "Select an existing bag to correct")
+            if source and source["bag"] != bag:
+                raise HTTPException(409, "Label does not belong to this bag")
+            if not source and any(
+                j["bag"] == bag and j["status"] == "submitted" and not j["reprint"]
+                for j in roast.label_jobs
+            ):
+                raise HTTPException(409, "Select a submitted label for this bag")
+            grams = _read_net_weight(
+                {"net_weight_grams": roast.bag_weights_grams[bag - 1]}, roast, required=True
+            )
+        elif source:
+            image = await _label_images().find_one(
+                {"_id": source["image_id"], "roast_id": roast.id}
+            )
+            if not image:
+                raise HTTPException(409, "Archived image missing. Cannot reprint exactly.")
+            theme = LabelTheme(**source["theme"])
+            return data, theme, source["grams"], source["bag"], image["png"], image["_id"]
+        else:
+            grams = _read_net_weight(body, roast, required=required)
+        _apply_label_overrides(data, roast, body.get("overrides"), reprint and not correction)
+        theme = _get_label_theme(request, body.get("style"))
+        data.weight_display = label_weight_display(grams, theme.layout)
+        png = await run_in_threadpool(build_preview_png, data, theme=theme)
+        return data, theme, grams, bag, png, None
+
     def _apply_label_overrides(data: LabelData, roast: Roast, overrides: Any, reprint: bool) -> None:
         if reprint and roast.last_label_drop is not None:
             data.bond_number = roast.last_label_drop.number
             data.drop_series = roast.last_label_drop.series
         if isinstance(overrides, dict):
+            for key, limit in (("flavor_notes", 1000), ("roast_name", 120)):
+                value = overrides.get(key)
+                if isinstance(value, str):
+                    setattr(data, key, value.strip()[:limit] or None)
             for key in ("coffee_name", "origin"):
                 value = overrides.get(key)
                 if isinstance(value, str) and value.strip():
@@ -1932,8 +2012,6 @@ def create_router() -> APIRouter:
     async def label_preview(request: Request) -> dict[str, Any]:
         import base64
 
-        from maillard.web.label_service import build_preview_png
-
         body = await request.json()
         roast_id = body.get("roast_id")
         if not roast_id:
@@ -1943,19 +2021,13 @@ def create_router() -> APIRouter:
         if result is None:
             return {"status": "error", "error": "Roast not found"}
 
-        roast = result["roast"]
-        grams = _read_net_weight(body, roast, required=False)
-        data = result["label_data"]
-        _apply_label_overrides(data, roast, body.get("overrides"), body.get("reprint") is True)
-        theme = _get_label_theme(request, body.get("style"))
-        data.weight_display = label_weight_display(grams, theme.layout)
-        png_bytes = build_preview_png(data, theme=theme)
+        data, _, _, _, png_bytes, _ = await _resolve_label(request, body, result, required=False)
         b64 = base64.b64encode(png_bytes).decode("ascii")
         return {
             "status": "ok",
             "image": f"data:image/png;base64,{b64}",
-            "sync_ok": result["sync_ok"],
-            "qr_url": result["qr_url"],
+            "sync_ok": result["sync_ok"] and data.qr_url == result["qr_url"],
+            "qr_url": data.qr_url,
         }
 
     @router.post("/labels/print")
@@ -1988,30 +2060,87 @@ def create_router() -> APIRouter:
                 "warnings": roast.site_warnings,
             }
 
-        grams = _read_net_weight(body, roast, required=True)
         reprint = body.get("reprint") is True
         weights = list(roast.bag_weights_grams)
         if not reprint and len(weights) >= roast.bags_packed:
             raise HTTPException(409, "All bags already labeled; reprint instead")
 
-        data = result["label_data"]
-        _apply_label_overrides(data, roast, body.get("overrides"), reprint)
-        theme = _get_label_theme(request, body.get("style"))
-        data.weight_display = label_weight_display(grams, theme.layout)
+        data, theme, grams, bag, png, image_id = await _resolve_label(
+            request, body, result, required=True
+        )
+        if body.get("expected_bag", bag) != bag:
+            raise HTTPException(409, "Bag progress changed. Refresh History before printing.")
         config = _get_state(request).config
         transport = _label_transport(config)
         if transport is None:
             raise HTTPException(503, "Printer not configured")
 
+        job_id = body.get("request_id", str(uuid4()))
+        if not isinstance(job_id, str) or not 1 <= len(job_id) <= 80:
+            raise HTTPException(422, "Invalid print request ID")
+        now = datetime.now(UTC)
+        job = {
+            "id": job_id, "at": now.isoformat(), "bag": bag, "grams": grams,
+            "reprint": reprint, "source_id": body.get("source_id"), "correction": "correct_bag" in body,
+            "status": "unknown", "transport": transport, "override": body.get("override") is True,
+            "fields": asdict(data), "style": theme.id, "image_id": image_id or str(uuid4()),
+            "theme": {
+                "id": theme.id, "name": theme.name, "width_inches": theme.width_inches,
+                "height_inches": theme.height_inches,
+            },
+        }
+        collection = Roast.get_motor_collection()
+        index = len(roast.label_jobs)
+        claim = await collection.update_one(
+            {
+                "_id": roast.id, "bags_packed": roast.bags_packed,
+                "label_jobs.id": {"$ne": job_id}, f"label_jobs.{index}": {"$exists": False},
+                f"bag_weights_grams.{len(weights)}": {"$exists": False},
+                "label_jobs": {"$not": {"$elemMatch": {
+                    "status": "unknown", "finished_at": {"$exists": False},
+                    "at": {"$gt": (now - timedelta(minutes=1)).isoformat()},
+                }}},
+            },
+            {"$push": {"label_jobs": job}},
+        )
+        if not claim.matched_count:
+            raise HTTPException(409, "Duplicate, changed or uncertain job. Check printer and refresh History.")
+        roast.label_jobs.append(job)
+
+        async def finish(status, printer):
+            job.update(status=status, transport=printer, finished_at=datetime.now(UTC).isoformat())
+            update = {"$set": {f"label_jobs.{index}": job}}
+            if status == "submitted" and not reprint:
+                update["$push"] = {"bag_weights_grams": float(grams)}
+                update["$set"]["last_label_drop"] = {
+                    "number": data.bond_number, "series": data.drop_series,
+                }
+            saved = await collection.update_one(
+                {"_id": roast.id, f"label_jobs.{index}.id": job_id}, update
+            )
+            if not saved.matched_count:
+                raise PyMongoError("Roast missing after label submission")
+
         try:
-            actual_transport = await run_in_threadpool(_send_label, data, theme, transport, config)
+            if image_id is None:
+                await _label_images().insert_one({
+                    "_id": job["image_id"], "roast_id": roast.id, "png": png,
+                })
+            actual_transport = await run_in_threadpool(_send_label, data, theme, png, transport, config)
+        except PyMongoError as exc:
+            await finish("failed", transport)
+            raise HTTPException(503, "Could not archive label. Nothing sent.") from exc
         except FileNotFoundError as exc:
+            await finish("failed", transport)
             _logger.exception("CUPS lp command unavailable")
             raise HTTPException(503, "CUPS lp command unavailable on the server") from exc
         except (TimeoutError, TimeoutExpired) as exc:
+            await finish("unknown", transport)
             _logger.exception("Label submission timed out over %s", transport)
             raise HTTPException(504, "Printer timed out. Check for a label before retrying.") from exc
         except (OSError, RuntimeError) as exc:
+            failed = isinstance(exc, (ConnectionRefusedError, RuntimeError))
+            await finish("failed" if failed else "unknown", transport)
             _logger.exception("Label submission failed via %s", transport)
             raise HTTPException(
                 502, "Printer submission failed. Check the printer connection or CUPS queue."
@@ -2022,43 +2151,33 @@ def create_router() -> APIRouter:
         if fallback:
             message += " (CUPS lp unavailable)"
         warning = None
-        if not reprint:
-            try:
-                update = await Roast.get_motor_collection().update_one(
-                    {"_id": roast.id},
-                    {
-                        "$push": {"bag_weights_grams": float(grams)},
-                        "$set": {
-                            "last_label_drop": {"number": data.bond_number, "series": data.drop_series},
-                        },
-                    },
-                )
-                if not update.matched_count:
-                    raise PyMongoError("Roast missing after label submission")
+        try:
+            await finish("submitted", actual_transport)
+            if not reprint:
                 weights.append(float(grams))
-            except PyMongoError:
-                _logger.exception("Could not record submitted label for roast %s", roast_id)
-                warning = "Could not save bag progress. Check the printer and refresh History before retrying."
+        except PyMongoError:
+            job["status"] = "unknown"
+            _logger.exception("Could not record submitted label for roast %s", roast_id)
+            warning = "Could not save bag progress. Check the printer and refresh History before retrying."
         return {
             "status": "ok",
             "message": message,
             "warning": warning,
             "printer": actual_transport,
             "fallback": fallback,
+            "label_jobs": _job_history(roast),
             "bag_weights_grams": weights,
             "bags_packed": roast.bags_packed,
         }
 
-    def _send_label(data, theme, transport, config):
+    def _send_label(data, theme, png, transport, config):
         from maillard.web.label_service import (
-            build_preview_png,
             build_zpl,
             print_via_cups,
             send_to_printer,
         )
 
         if transport == "cups":
-            png = build_preview_png(data, theme=theme)
             try:
                 print_via_cups(
                     png,
@@ -2073,7 +2192,7 @@ def create_router() -> APIRouter:
                 _logger.warning("lp unavailable; falling back to TCP label printing")
             else:
                 return "cups"
-        send_to_printer(build_zpl(data, theme=theme), config.zebra_host, config.zebra_port)
+        send_to_printer(build_zpl(data, theme=theme, png_bytes=png), config.zebra_host, config.zebra_port)
         return "tcp"
 
     def _label_transport(config):
@@ -2089,6 +2208,9 @@ def create_router() -> APIRouter:
         if result is None:
             return {"status": "error", "error": "Roast not found"}
         return {
+            "label_jobs": _job_history(result["roast"]),
+            "bag_weights_grams": result["roast"].bag_weights_grams,
+            "bags_packed": result["roast"].bags_packed,
             "weights_ok": result["roast"].roasted_weight_grams is not None
             and result["roast"].bags_packed is not None,
             "sync_ok": result["sync_ok"],
